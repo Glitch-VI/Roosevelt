@@ -3443,33 +3443,25 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
                 .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
             match created {
-                Ok(dev) => match enhanced_barriers(&dev) {
-                    Ok(()) => {
-                        if let Some(ref d) = desc {
-                            crate::mfg::set_device_adapter(d.AdapterLuid);
-                        } else {
-                            // SAFETY: live D3D12 device.
-                            crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
-                        }
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            "host device: selected high-performance adapter"
-                        );
-                        return Ok(dev);
+                Ok(dev) => {
+                    // A card without enhanced barriers is no longer skipped:
+                    // the layer records the legacy barrier each enhanced one
+                    // stands for (`crate::barriers`).
+                    host_barriers(&dev);
+                    if let Some(ref d) = desc {
+                        crate::mfg::set_device_adapter(d.AdapterLuid);
+                    } else {
+                        // SAFETY: live D3D12 device.
+                        crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
                     }
-                    Err(e) => {
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            error = %e,
-                            "host device: skipping adapter without enhanced barriers"
-                        );
-                        last_err = Some(e);
-                    }
-                },
+                    tracing::info!(
+                        adapter = %name,
+                        vendor = format_args!("{vendor:#06x}"),
+                        vram_mb,
+                        "host device: selected high-performance adapter"
+                    );
+                    return Ok(dev);
+                }
                 Err(e) => {
                     tracing::info!(
                         adapter = %name,
@@ -3486,51 +3478,56 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut device: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
-    enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
+    host_barriers(&device);
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
     Ok(device)
 }
 
-/// What the host device must have for the layer's barriers: D3D12 enhanced
-/// barriers (`D3D12_OPTIONS12.EnhancedBarriersSupported`), and its lists as
-/// `ID3D12GraphicsCommandList7`, whose `Barrier` records them. The title's
-/// barrier groups and the layer's own waits go to the host as enhanced
-/// barriers (`crate::barriers`), and a title texture's host texture is
-/// made in the layout the title names, which `ID3D12Device10` takes. The
-/// error names the missing one; a device without it is no host device.
-fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
+/// Reads what the host device offers for the layer's barriers, and tells
+/// `crate::barriers`: D3D12 enhanced barriers
+/// (`D3D12_OPTIONS12.EnhancedBarriersSupported`) where the driver has them,
+/// the legacy `ResourceBarrier` transitions where not (AMD Polaris, a driver
+/// of 2023). The device is kept either way: the layout model of the barriers
+/// is what a card may lack, and the layer stands in for it.
+///
+/// The other two are only noted: `ID3D12Device10` (`CreateCommittedResource3`,
+/// a texture made in a layout) and `ID3D12GraphicsCommandList7` (the
+/// `Barrier` call), both given by the runtime even where the driver has no
+/// enhanced barriers.
+fn host_barriers(device: &ID3D12Device) {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: writes `options` of the given size.
-    let ok = unsafe {
+    let read = unsafe {
         device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
             .is_ok()
     };
-    if !ok || !options.EnhancedBarriersSupported.as_bool() {
-        return Err(windows::core::Error::new(
-            DXGI_ERROR_UNSUPPORTED,
-            "the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which \
-             the layer requires",
-        ));
+    let enhanced = read && options.EnhancedBarriersSupported.as_bool();
+    crate::barriers::set_enhanced(enhanced);
+    if enhanced {
+        tracing::info!("host device: enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported)");
+    } else {
+        tracing::warn!(
+            "host device: no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported is {read} and {}): \
+             recording the legacy ResourceBarrier each one stands for (compat mode)",
+            options.EnhancedBarriersSupported.as_bool()
+        );
     }
-    device.cast::<ID3D12Device10>().map_err(|e| {
-        windows::core::Error::new(
-            e.code(),
-            "the host device is no ID3D12Device10 (D3D12 enhanced barriers: a texture made in a layout), which the \
-             layer requires",
-        )
-    })?;
-    crate::allocators::closed_list(crate::allocators::DIRECT, device)?
-        .cast::<ID3D12GraphicsCommandList7>()
-        .map(drop)
-        .map_err(|e| {
-            windows::core::Error::new(
-                e.code(),
-                "the host device's command lists are no ID3D12GraphicsCommandList7 (D3D12 enhanced barriers), \
-                 which the layer requires",
-            )
-        })
+    if device.cast::<ID3D12Device10>().is_err() {
+        tracing::warn!(
+            "host device: no ID3D12Device10: a texture made in a layout (CreateCommittedResource3) is unavailable, so \
+             the texture's first state is the legacy one"
+        );
+    }
+    match crate::allocators::closed_list(crate::allocators::DIRECT, device) {
+        Ok(list) => {
+            if let Err(e) = list.cast::<ID3D12GraphicsCommandList7>() {
+                tracing::warn!(error = %e, "host device: its command lists are no ID3D12GraphicsCommandList7");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "host device: no list to ask for ID3D12GraphicsCommandList7"),
+    }
 }
 
 /// Places of a list's `held_lately`.
@@ -8543,7 +8540,11 @@ impl Host {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
-            if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+            if let Some(list7) = list
+                .cast::<ID3D12GraphicsCommandList7>()
+                .ok()
+                .filter(|_| crate::barriers::enhanced())
+            {
                 let global = D3D12_GLOBAL_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_COPY,
                     SyncAfter: D3D12_BARRIER_SYNC_COPY,

@@ -80,9 +80,20 @@
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+    D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -992,9 +1003,136 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Whether the host device has D3D12 enhanced barriers, set once at startup
+/// ([`set_enhanced`]). Without them the layer records the legacy barriers
+/// they stand for ([`record_legacy`]): a card that reports copy, compute and
+/// graphics but no enhanced barriers (AMD Polaris with a driver of 2023) can
+/// still run the translated work, only with transitions instead of
+/// layouts.
+static ENHANCED: AtomicBool = AtomicBool::new(true);
+
+/// Says whether the host device has enhanced barriers.
+pub(crate) fn set_enhanced(enhanced: bool) {
+    ENHANCED.store(enhanced, Ordering::Relaxed);
+}
+
+/// Whether the host device has enhanced barriers ([`set_enhanced`]).
+pub(crate) fn enhanced() -> bool {
+    ENHANCED.load(Ordering::Relaxed)
+}
+
+/// The legacy state a texture in host layout `layout` is in: what the
+/// enhanced barriers specification pairs with the layout (each layout is a
+/// promise of what the following commands do with the texture, and a legacy
+/// state says the same).
+fn legacy_state(layout: u32) -> D3D12_RESOURCE_STATES {
+    match layout {
+        LAYOUT_COMMON => D3D12_RESOURCE_STATE_COMMON,
+        LAYOUT_GENERIC_READ => D3D12_RESOURCE_STATE_GENERIC_READ,
+        LAYOUT_RENDER_TARGET => D3D12_RESOURCE_STATE_RENDER_TARGET,
+        LAYOUT_UNORDERED_ACCESS => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        LAYOUT_DEPTH_STENCIL_WRITE => D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        LAYOUT_DEPTH_STENCIL_READ => D3D12_RESOURCE_STATE_DEPTH_READ,
+        LAYOUT_SHADER_RESOURCE => D3D12_RESOURCE_STATES(
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+        ),
+        LAYOUT_COPY_SOURCE => D3D12_RESOURCE_STATE_COPY_SOURCE,
+        LAYOUT_COPY_DEST => D3D12_RESOURCE_STATE_COPY_DEST,
+        LAYOUT_RESOLVE_SOURCE => D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+        LAYOUT_RESOLVE_DEST => D3D12_RESOURCE_STATE_RESOLVE_DEST,
+        LAYOUT_SHADING_RATE_SOURCE => D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE,
+        LAYOUT_DIRECT_GENERIC_READ => D3D12_RESOURCE_STATES(
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+        ),
+        // LAYOUT_UNDEFINED: the contents are given up, so any state is a
+        // legal place to start from; COMMON is the one D3D12 names.
+        _ => D3D12_RESOURCE_STATE_COMMON,
+    }
+}
+
+/// The legacy subresource index a barrier's range names: every subresource
+/// where the range is not one (a legacy barrier names one index or all).
+fn legacy_subresource(sub: [u32; 6]) -> u32 {
+    if sub[0] == ALL_SUBRESOURCES || sub[1] > 1 || sub[3] > 1 || sub[5] > 1 {
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+    } else {
+        sub[0]
+    }
+}
+
+/// The texture the barrier record `texture` names, borrowed for the call:
+/// the caller holds it alive, so the wrapper never releases it.
+fn borrowed(texture: *mut core::ffi::c_void) -> ManuallyDrop<Option<ID3D12Resource>> {
+    // SAFETY: the recorded barrier lives for this call and the caller holds
+    // the texture; `ManuallyDrop` keeps the reference it does not own.
+    let resource = ManuallyDrop::new(unsafe { ID3D12Resource::from_raw(texture) });
+    ManuallyDrop::new(Some(ManuallyDrop::into_inner(resource)))
+}
+
+/// One legacy `ResourceBarrier` call of the barriers `globals` and
+/// `textures` stand for, on a device without enhanced barriers: each
+/// texture entry as the transition between the legacy states of its two
+/// layouts (or a UAV barrier where its layout does not change), and a
+/// global entry as the UAV barrier of everything it orders (the one
+/// barrier a global entry can be on the legacy model).
+fn record_legacy(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(globals.len() + textures.len());
+    let uav = |resource: *mut core::ffi::c_void| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrowed(resource) }),
+        },
+    };
+    for global in globals {
+        // A global barrier orders every access at once; the legacy model
+        // names the unordered accesses alone (the others follow the list's
+        // order). No resource: every one.
+        let writes = global.access[0] & ACCESS_UNORDERED_ACCESS != 0 || global.access[1] & ACCESS_UNORDERED_ACCESS != 0;
+        let all = global.sync[0] == SYNC_ALL || global.sync[1] == SYNC_ALL || global.sync[0] & SYNC_ALL != 0;
+        if writes || all {
+            barriers.push(uav(core::ptr::null_mut()));
+        }
+    }
+    for texture in textures {
+        let before = legacy_state(texture.layout[0]);
+        let after = legacy_state(texture.layout[1]);
+        if before == after {
+            if texture.access[0] & ACCESS_UNORDERED_ACCESS != 0 || texture.access[1] & ACCESS_UNORDERED_ACCESS != 0 {
+                barriers.push(uav(texture.resource));
+            }
+            continue;
+        }
+        barriers.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: borrowed(texture.resource),
+                    Subresource: legacy_subresource(texture.sub),
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        });
+    }
+    if barriers.is_empty() {
+        return;
+    }
+    // SAFETY: the list is open, the records live for the call, and each
+    // texture they name is held by the caller.
+    unsafe { list.ResourceBarrier(&barriers) };
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if !enhanced() {
+        if let Ok(list) = list7.cast::<ID3D12GraphicsCommandList>() {
+            record_legacy(&list, globals, textures);
+        }
+        return;
+    }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1115,6 +1253,10 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
 /// have the interface, `crate::host` `enhanced_barriers`).
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+    if !enhanced() {
+        record_legacy(list, &[FULL], &[]);
+        return Ok(());
+    }
     record(&list.cast()?, &[FULL], &[]);
     Ok(())
 }

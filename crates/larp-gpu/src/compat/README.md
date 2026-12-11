@@ -133,21 +133,62 @@ What it does **not** test: shadows. Shadows come from ray tracing, which is a
 different substitute (`rt.rs`). Barycentrics say *where inside a triangle* a
 pixel is; they say nothing about light.
 
-## Status
+## Step A, done on 12/12/2026: the device exists
 
-This is a skeleton. The types and the order of the calls are written; the calls
-themselves are `todo!()`. Nothing calls this module yet. `bary.rs` is the most
-advanced of the files: its weight and expansion code is real and tested.
+Before today the run stopped at the device: `host::enhanced_barriers` asked the
+card for enhanced barriers, the RX 580 said no, and the layer skipped the card.
+There was no device, so nothing else could happen.
 
-To start it, add one line to `crates/larp-gpu/src/lib.rs`:
+What changed, in the real code (not in this folder):
 
-```rust
-pub mod compat;
+| File | Change |
+|---|---|
+| `crates/larp-gpu/src/host.rs` | `enhanced_barriers` is now `host_barriers`: it **reads** the capability and keeps the device. It also says in the log which style of barriers the run will use. |
+| `crates/larp-gpu/src/barriers.rs` | New `record_legacy`: every texture barrier becomes a legacy transition (`ResourceBarrier`) between the two states its two layouts stand for; every global barrier becomes the UAV barrier it can be. `record` picks the path from one flag. |
+| `crates/larp-gpu/src/host.rs` (copy queue) | The copy queue's enhanced barrier is recorded only where the card has enhanced barriers. |
+
+### What the card says, measured on the RX 580 2048SP (driver 31.0.12027.9001)
+
+`tools/compat-probe/src/bin/caps_probe.rs`, run beside `D3D12\D3D12Core.dll`:
+
+| Question | Answer |
+|---|---|
+| enhanced barriers (`D3D12_OPTIONS12`) | **no** |
+| `ID3D12Device10` | yes |
+| `ID3D12Device11` | yes |
+| `CreateCommittedResource3` with a layout | **yes** (the texture is made) |
+| `ID3D12GraphicsCommandList7` | yes |
+| `Barrier()` on the list | called, but `Close()` then fails with `0x80070057` and the device is removed (`0x887A0001`) |
+
+So the runtime takes the new interface, and the **driver refuses the barrier
+itself**. That is why the layer must write legacy barriers: there is no switch
+to flip.
+
+### The proof that the substitute works
+
+`tools/compat-probe/src/bin/legacy_probe.rs` does on the real card what the
+layer now does: it makes a 4x4 texture **in the render target layout**, takes it
+to a copy source with a legacy transition, clears it red, copies it out and
+reads the pixel back. Result:
+
+```
+fence at 1
+device removed reason: Ok(())
+pixel read back: [ff, 00, 00, ff]
+legacy barriers: the device works, and the pixels are right
 ```
 
-The first place that will use it is `host::enhanced_barriers` in
-`crates/larp-gpu/src/host.rs`: today it stops the run, and it becomes a question
-to `compat::Caps` followed by `compat::plan`.
+That is step A: a device that runs the translated work.
+
+## Status
+
+`bary.rs` and the barrier translation are real and tested. The other files of
+this folder are still a skeleton (`todo!()`), and nothing in the layer calls
+them yet.
+
+The next wall after step A is the shader gate (`host::require_shader_caps`): the
+run stops there because the card has no mesh shaders and no `SV_Barycentrics`.
+That is step B and C of the plan.
 
 ## Try the idea today
 
