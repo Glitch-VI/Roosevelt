@@ -1555,6 +1555,12 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
+                // A descriptor heap bound directly (shader model 6.6).
+                // Measured on the RX 580: without these two flags every
+                // pipeline is refused (the translated shaders index the
+                // heap), and with them 412 compute pipelines are refused
+                // while the rest are made. Keeping them is the closest
+                // state to a working run.
                 Flags: input
                     | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED

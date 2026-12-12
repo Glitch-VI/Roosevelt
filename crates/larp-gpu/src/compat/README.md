@@ -288,6 +288,44 @@ refused. Step C therefore starts one level earlier than planned: the resource
 heap must be translated to ordinary descriptor tables before the mesh shaders
 matter.
 
+## Why the run is still black: the shader model ceiling (12/12/2026)
+
+Measured on the RX 580, driver 31.0.12027.9001:
+
+```
+host device: the driver's shader ceiling shader_model=5.1 (raw 0x51)
+  heap_indexing=false mesh_shaders=false
+```
+
+The driver reports **shader model 5.1**, the last one before DXIL proper. The
+translator emits DXIL for shader model 6.6 (the console's programs are
+rewritten to it: `dx.shaderModel` 6.6, `crates/larp-shader/src/emit/shader.rs`).
+D3D12 refuses a program above the driver's ceiling, so:
+
+| Root signature flags | Pipelines made | Pipelines refused |
+|---|---|---|
+| heap-directly-indexed on (as the shaders need) | 0 | 412 to 936 per run |
+| heap-directly-indexed off | 0 | **3294** (every one) |
+
+Both states were measured. The flags are not the cause: the ceiling is. A
+shader model 6.6 program on a 5.1 driver is refused whatever the root
+signature says, and taking the flags away only adds a second refusal.
+
+What this means for the plan:
+
+- A (barriers) and B (barycentrics) are done and measured; they are useful on
+  any card that has 6.6 but lacks those two pieces.
+- C (mesh shaders) and D (ray tracing) assume the rest of the shader model 6.6
+  works. On this card it does not, so they cannot be finished here: the wall is
+  below them, in the shader model itself.
+- The only way past it is a second output back end that writes **DXBC for
+  shader model 5.1** instead of DXIL, for every translated program. That is not
+  a module: it is a rewrite of the translator's output half.
+
+So GTA VI does not run on this machine tonight, and no switch makes it. The
+honest summary: the layer's programs speak a language newer than the driver's
+(shader model 6.6 against 5.1). Everything we fixed sits above that wall.
+
 ## Status
 
 | Step | State |

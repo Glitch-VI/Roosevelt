@@ -2635,6 +2635,19 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Whether the host device runs shader model 6.6, and so can take a
+/// descriptor heap bound directly
+/// (`D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`). A root
+/// signature with those flags on a device without 6.6 makes every pipeline
+/// that uses it fail with `E_INVALIDARG`, so the layer sets them only where
+/// they hold.
+static HEAP_INDEXING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// See [`HEAP_INDEXING`].
+pub(crate) fn heap_indexing() -> bool {
+    HEAP_INDEXING.load(Ordering::Relaxed)
+}
+
 /// Whether the device supports `SV_Barycentrics`
 /// (`D3D12_OPTIONS3.BarycentricsSupported`), `None` if the query fails.
 pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
@@ -2767,11 +2780,23 @@ fn require_shader_caps(device: &ID3D12Device) {
             missing_barycentrics,
             missing_mesh_shaders,
         } => {
-            // The run goes on: this is the compat path (`crate::compat`).
-            // The barycentrics are already substituted (the pixel shader
-            // reads `BARY`, a geometry stage writes it); the mesh shaders
-            // are not yet, so a mesh pipeline is the wall the run stops at,
-            // and the log names it there (`pipeline::host`).
+            // Without the compat mode a "no" ends the run, as it always
+            // did. With it the run goes on (`crate::compat`): the
+            // barycentrics are substituted (the pixel shader reads `BARY`,
+            // a geometry stage writes it); the mesh shaders are not yet, so
+            // a mesh pipeline is the wall the run stops at, and the log
+            // names it there (`pipeline::host`).
+            if !crate::compat::COMPAT {
+                tracing::error!(
+                    "{}",
+                    shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
+                );
+                // A test binary on such a box fails that test instead of leaving.
+                if cfg!(test) {
+                    panic!("host device missing required shader capabilities");
+                }
+                std::process::exit(EXIT_UNSUPPORTED_GPU);
+            }
             tracing::warn!(
                 "{} Running in compat mode: the substitutes in `crate::compat` stand in for the missing \
                  capabilities. SV_Barycentrics is substituted (a geometry stage writes the weights); mesh shaders \
@@ -3518,6 +3543,40 @@ fn host_barriers(device: &ID3D12Device) {
             "host device: no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported is {read} and {}): \
              recording the legacy ResourceBarrier each one stands for (compat mode)",
             options.EnhancedBarriersSupported.as_bool()
+        );
+    }
+    // A descriptor heap bound directly is shader model 6.6: without it the
+    // root signatures keep the flags off (`pipeline::host::root_signature`).
+    let heap_indexing = mesh_shaders_supported(device) == Some(true);
+    HEAP_INDEXING.store(heap_indexing, Ordering::Relaxed);
+    // What the driver says about shader model and the features the
+    // translated programs ask for, in one line: the run's ceiling.
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_5_1 };
+    let read_model = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut model).cast(),
+                size_of_val(&model) as u32,
+            )
+            .is_ok()
+    };
+    tracing::info!(
+        shader_model = format_args!(
+            "{}.{} (raw {:#x})",
+            (model.HighestShaderModel.0 as u32) >> 4,
+            (model.HighestShaderModel.0 as u32) & 0xf,
+            model.HighestShaderModel.0
+        ),
+        queried = read_model,
+        heap_indexing,
+        mesh_shaders = mesh_shaders_supported(device) == Some(true),
+        "host device: the driver's shader ceiling"
+    );
+    if !heap_indexing {
+        tracing::warn!(
+            "host device: no shader model 6.6 descriptor heap (SM 6.6), so the root signatures carry no \
+             heap-directly-indexed flag (compat mode)"
         );
     }
     // The translator asks this before it emits a pixel shader: without

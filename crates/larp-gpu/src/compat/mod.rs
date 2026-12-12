@@ -35,6 +35,14 @@
 //! Every function that would touch the device is `todo!()`. The types and the
 //! call order are the design; the calls themselves are not written.
 
+/// Whether the run substitutes what the host GPU lacks.
+///
+/// `false`: the run refuses a GPU without the capabilities, exactly as it
+/// always did (`crate::host::require_shader_caps`). `true`: it goes on with
+/// the substitutes of this module, and only the ones that are written are
+/// kept: today the barriers and the barycentrics.
+pub const COMPAT: bool = true;
+
 pub mod bary;
 pub mod barriers;
 pub mod cache;

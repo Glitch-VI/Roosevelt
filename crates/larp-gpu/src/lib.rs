@@ -21,6 +21,8 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod askwhy;
+/// What the host GPU lacks, made in software (`crate::compat::README.md`).
+pub mod compat;
 mod texheap;
 mod barriers;
 mod byteviews;
