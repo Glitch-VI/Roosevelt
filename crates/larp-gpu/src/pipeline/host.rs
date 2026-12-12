@@ -987,12 +987,37 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
+        // A card without `SV_Barycentrics` (AMD Polaris) reads the weights
+        // from an interpolated attribute, and somebody must write it: a
+        // geometry stage that passes the vertex shader's outputs through and
+        // writes (1, 0), (0, 1), (0, 0) at the triangle's three corners.
+        // Triangles only: a stage declared for triangles cannot serve a line
+        // or point list, and those shaders do not ask for weights.
+        let mut bary_stage = None;
+        if rect_gs.is_none() && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE {
+            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
+            if let Some(ps) = ps
+                && larp_shader::emit::needs_weights(&ps.host.dxil)
+            {
+                let vs = &stages[0].0.translated()?.host.dxil;
+                match larp_shader::emit::bary_gs(vs, &ps.host.dxil) {
+                    Ok(gs) if !gs.is_empty() => bary_stage = Some(gs),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        "barycentric geometry stage: not made; the pipeline has no weights"
+                    ),
+                }
+            }
+        }
+        let geometry_stage = rect_gs.clone().or(bary_stage);
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: geometry_stage.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -1022,7 +1047,7 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+            Some(gs) => super::blobs::name("graphics geometry stage", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
@@ -1043,12 +1068,12 @@ impl HostPipeline {
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
         let made = with_rect_fallback(
-            rect_gs.is_some(),
+            geometry_stage.is_some(),
             |with_gs| {
                 if !with_gs {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                make(&desc, &name(geometry_stage.as_ref().filter(|_| with_gs)))
             },
             super::blobs::passed_over,
             || {

@@ -11,6 +11,9 @@ publish = false
 [workspace]
 
 [dependencies]
+# The layer's own translator, for the synthetic geometry shader the
+# barycentrics substitute needs (`larp_shader::emit::bary_gs`).
+larp-shader = { path = "../../crates/larp-shader" }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

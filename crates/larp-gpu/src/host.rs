@@ -3514,6 +3514,16 @@ fn host_barriers(device: &ID3D12Device) {
             options.EnhancedBarriersSupported.as_bool()
         );
     }
+    // The translator asks this before it emits a pixel shader: without
+    // barycentrics the weights come from an attribute the geometry stage
+    // writes (`crate::pipeline::host`, `larp_shader::emit::bary_gs`).
+    larp_shader::set_host_barycentrics(barycentrics_supported(device) != Some(false));
+    if barycentrics_supported(device) == Some(false) {
+        tracing::warn!(
+            "host device: no SV_Barycentrics (D3D12_OPTIONS3.BarycentricsSupported): the pixel shaders read the \
+             weights from an interpolated attribute a geometry stage writes (compat mode)"
+        );
+    }
     if device.cast::<ID3D12Device10>().is_err() {
         tracing::warn!(
             "host device: no ID3D12Device10: a texture made in a layout (CreateCommittedResource3) is unavailable, so \
