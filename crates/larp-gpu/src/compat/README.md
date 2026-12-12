@@ -180,15 +180,57 @@ legacy barriers: the device works, and the pixels are right
 
 That is step A: a device that runs the translated work.
 
+## Step B, half done on 12/12/2026: the pixel shader no longer asks the card
+
+The first half of B is in the real translator (`crates/larp-shader`):
+
+| Change | Where |
+|---|---|
+| `larp_shader::set_host_barycentrics(has)` and `host_barycentrics()`: one flag, set at startup | `crates/larp-shader/src/lib.rs` |
+| A pixel shader reads its weights from an ordinary interpolated attribute (`BARY`, two floats, same interpolation mode) instead of `SV_Barycentrics` | `emit/lower.rs`, `barycentric_attribute` |
+| Three unit tests: the element is no system value, every mode survives, the flag picks the path | `emit/lower.rs` |
+
+Why an ordinary attribute gives the same numbers: the weights are a straight-line
+function of the pixel's place on the screen. The rasterizer already interpolates
+any value that way, and with the same perspective correction. So (0, 1) at the
+first corner, (0, 0) at the second and (0, 0) at the third, interpolated, **is**
+i and j. No extra buffer, no extra pass.
+
+### What is still missing (the second half of B)
+
+Somebody must **write** `BARY` at every corner. That is the vertex shader, and
+here the trouble starts:
+
+- In a vertex shader you know the vertex's id (`SV_VertexID`), but not *which
+  corner of the triangle* it is. For a list without indices, `id % 3` gives it.
+- With an index buffer, `SV_VertexID` is the **index value**, not the position in
+  the list. `index % 3` is a different number, so the weights land on the wrong
+  corners.
+
+The title uses index buffers everywhere, so the vertex shader alone is not
+enough. Two ways out, both real work:
+
+1. **A passthrough geometry shader**: it knows the three vertices of each
+   triangle in order, so it writes (1,0), (0,1), (0,0) itself. The card has
+   geometry shaders (SM 5.0). The layer must build this shader and pass every
+   vertex output through it.
+2. **Expand the draw**: turn the indexed draw into a plain list with the vertex
+   data copied three times, so `id % 3` becomes true. Costs memory and a CPU
+   copy for each draw.
+
+The flag is therefore **off** (`host_barycentrics()` stays true) until one of the
+two is in: with the flag on and no writer, the pipeline would be refused (the
+pixel input has no matching vertex output), not just wrong.
+
 ## Status
 
-`bary.rs` and the barrier translation are real and tested. The other files of
-this folder are still a skeleton (`todo!()`), and nothing in the layer calls
-them yet.
+`bary.rs`, the barrier translation and the pixel side of the barycentrics are
+real and tested. The other files of this folder are still a skeleton
+(`todo!()`), and nothing in the layer calls them yet.
 
 The next wall after step A is the shader gate (`host::require_shader_caps`): the
 run stops there because the card has no mesh shaders and no `SV_Barycentrics`.
-That is step B and C of the plan.
+Step B removes the second reason; step C (mesh shaders) removes the first.
 
 ## Try the idea today
 

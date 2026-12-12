@@ -53,6 +53,23 @@ pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
 pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
 pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
 
+/// Whether the host GPU evaluates `SV_Barycentrics` itself
+/// (`D3D12_OPTIONS3.BarycentricsSupported`), set once at startup by
+/// `larp-gpu`. Where it does not (AMD Polaris with a driver of 2023), a pixel
+/// shader reads the weights from an ordinary interpolated attribute the
+/// vertex stage writes ([`emit::lower`] `barycentric`).
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Says whether the host GPU evaluates `SV_Barycentrics` ([`host_barycentrics`]).
+pub fn set_host_barycentrics(has: bool) {
+    HOST_BARYCENTRICS.store(has, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU evaluates `SV_Barycentrics` itself.
+pub fn host_barycentrics() -> bool {
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The translator's core sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a
 /// rebuild that changed no file here keeps them (the fork larp-amd,

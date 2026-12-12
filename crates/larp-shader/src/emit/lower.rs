@@ -4272,6 +4272,9 @@ impl<'a> Lower<'a> {
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
         }
+        if !crate::host_barycentrics() {
+            return self.barycentric_attribute(mode, index);
+        }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
         let bary = |e: &SigElement| e.kind == 28;
@@ -4312,6 +4315,36 @@ impl<'a> Lower<'a> {
         e.interp = mode;
         self.s.flags |= flags::BARYCENTRICS;
         self.load_any_input(id, index + 1)
+    }
+
+    /// Barycentric `index` (0 i, 1 j) of interpolation `mode` from an
+    /// ordinary interpolated attribute (`BARY`, two channels) instead of
+    /// `SV_Barycentrics`: the host GPU has no barycentrics (AMD Polaris).
+    ///
+    /// The weights are affine in screen space, so the rasterizer's own
+    /// interpolation of (0, 1) at the triangle's first vertex, (0, 0) at the
+    /// second and (0, 0) at the third is exactly i and j, with the same
+    /// perspective correction `SV_Barycentrics` would use. The vertex stage
+    /// writes those two channels at every corner.
+    fn barycentric_attribute(&mut self, mode: u8, index: u8) -> Val {
+        const NAME: &str = "BARY";
+        let id = match self.s.inputs.iter().position(|e| e.name == NAME) {
+            Some(id) => id,
+            None => {
+                let row = self
+                    .s
+                    .inputs
+                    .iter()
+                    .filter_map(|e| e.row)
+                    .map(|r| r + 1)
+                    .max()
+                    .unwrap_or(0);
+                self.s.inputs.push(barycentric_attribute_element(mode, row));
+                self.s.inputs.len() - 1
+            }
+        };
+        self.s.inputs[id].interp = mode;
+        self.load_any_input(id, index)
     }
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
@@ -15520,6 +15553,24 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// The input element a pixel shader without `SV_Barycentrics` reads its
+/// weights from: an ordinary interpolated attribute (`kind` 0, so no system
+/// value), two float channels, in the row after the signature's others.
+fn barycentric_attribute_element(mode: u8, row: u32) -> SigElement {
+    SigElement {
+        name: "BARY".into(),
+        index: 0,
+        kind: 0,
+        comp: 9,
+        interp: mode,
+        row: Some(row),
+        col: 0,
+        cols: 2,
+        usage: 0,
+        half: false,
+    }
+}
+
 /// The DXIL interpolation mode of a kind of barycentrics (none for the
 /// pull model).
 fn interp_mode(kind: Barycentric) -> Option<u8> {
@@ -16812,5 +16863,50 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod barycentric_attribute_tests {
+    use super::*;
+
+    /// The substitute is a plain interpolated row: no system value (28 is
+    /// `SV_Barycentrics`), two float channels, the mode the console asked for.
+    #[test]
+    fn the_substitute_is_an_ordinary_interpolated_attribute() {
+        let e = barycentric_attribute_element(2, 5);
+        assert_eq!(e.name, "BARY");
+        assert_eq!(e.kind, 0);
+        assert_eq!(e.comp, 9);
+        assert_eq!(e.interp, 2);
+        assert_eq!((e.row, e.col, e.cols), (Some(5), 0, 2));
+    }
+
+    /// Every mode the console uses survives the move to the attribute.
+    #[test]
+    fn every_interpolation_mode_is_kept() {
+        for kind in [
+            Barycentric::PerspectiveCenter,
+            Barycentric::PerspectiveCentroid,
+            Barycentric::PerspectiveSample,
+            Barycentric::LinearCenter,
+            Barycentric::LinearCentroid,
+            Barycentric::LinearSample,
+        ] {
+            let mode = interp_mode(kind).expect("a mode");
+            assert_eq!(barycentric_attribute_element(mode, 0).interp, mode);
+        }
+        // The pull model has none on the console either.
+        assert_eq!(interp_mode(Barycentric::PerspectivePullModel), None);
+    }
+
+    /// The flag decides the path, and only the substitute is off by default.
+    #[test]
+    fn the_host_capability_selects_the_path() {
+        assert!(crate::host_barycentrics());
+        crate::set_host_barycentrics(false);
+        assert!(!crate::host_barycentrics());
+        crate::set_host_barycentrics(true);
+        assert!(crate::host_barycentrics());
     }
 }
