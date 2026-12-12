@@ -687,6 +687,16 @@ impl HostPipeline {
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
+            // The wall of step C. Said once, with the name of the pipeline,
+            // so a run says where the compat work stops.
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    ?shaders,
+                    "host mesh pipeline: refused, the host GPU has no mesh shaders (or no shader model 6.6): this is \
+                     the mesh substitute `crate::compat::mesh` has to fill (step C)"
+                );
+            });
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {

@@ -196,7 +196,46 @@ any value that way, and with the same perspective correction. So (0, 1) at the
 first corner, (0, 0) at the second and (0, 0) at the third, interpolated, **is**
 i and j. No extra buffer, no extra pass.
 
-### What is still missing (the second half of B)
+### The second half of B, done on 12/12/2026: a geometry shader writes the weights
+
+`larp_shader::emit::bary_gs` builds a small **geometry shader** from the two
+already compiled shaders. It reads the vertex shader's outputs, writes them
+back unchanged, and adds the two weight channels: (1, 0) at the first corner,
+(0, 1) at the second, (0, 0) at the third. The rasterizer interpolates them
+with the same perspective correction `SV_Barycentrics` would use.
+
+Why a geometry shader and not the vertex shader: only the geometry stage knows
+*which corner* of the triangle a vertex is. With an index buffer,
+`SV_VertexID` is the index value, not the place in the list, so `id % 3` names
+the wrong corner.
+
+`pipeline/host.rs` makes this stage when the pixel shader's signature names
+`BARY` (a card with `SV_Barycentrics` never asks for it), and puts it in the
+pipeline between the vertex and pixel stages.
+
+**The proof on the RX 580** (`tools/compat-probe/src/bin/bary_gs_probe.rs`):
+the layer's geometry shader, a real D3D12 pipeline (VS + GS + PS), a triangle,
+and the pixels read back:
+
+```
+pipeline state: creato (VS + GS + PS)
+fence 1; device removed: Ok(())
+angolo sinistro [237, 9, 9] (rosso), destro [8, 238, 9] (verde), alto [5, 6, 244] (blu), centro [67, 68, 119]
+geometry shader: i pesi arrivano interpolati e al posto giusto: SÌ
+```
+
+Red at the first corner, green at the second, blue at the third, and a smooth
+mix in the middle: those are i and j, computed without `SV_Barycentrics`.
+`bary_gs.png` is the picture.
+
+Two things the probe taught (both now in the code):
+
+- the weight row must be the **pixel shader's** register row, not a free one:
+  D3D12 links a pixel input to the register the stage before writes;
+- an empty stage must be `D3D12_SHADER_BYTECODE::default()`, never a pointer
+  with length 0 (it crashed the runtime).
+
+### What the old plan said (kept for the record)
 
 Somebody must **write** `BARY` at every corner. That is the vertex shader, and
 here the trouble starts:
@@ -222,15 +261,44 @@ The flag is therefore **off** (`host_barycentrics()` stays true) until one of th
 two is in: with the flag on and no writer, the pipeline would be refused (the
 pixel input has no matching vertex output), not just wrong.
 
+## Step C, started on 12/12/2026: the game runs for the first time
+
+The startup gate (`host::require_shader_caps`) no longer stops the run: it
+says what is missing and goes on. The run then needs `LARP_ALLOW_NO_RT=1`
+(an existing switch) for the missing ray tracing.
+
+What the RX 580 did with `LARP_ALLOW_NO_RT=1`:
+
+```
+60.0 fps, 16.7 ms/frame ... 16 draws/frame; dropped per frame: 0 without a
+host pipeline (60028 being made)
+```
+
+**302 frames at 60 fps.** The first time the title ran at all on this card. The
+picture is not the game yet: 412 pipelines were refused with `0x80070057`,
+every one of them a **compute** pipeline, and 60028 draws a frame are waiting
+for a pipeline.
+
+The compute refusals are the next wall, and they are not about barycentrics:
+the layer's root signatures carry
+`D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` and
+`..._SAMPLER_HEAP_DIRECTLY_INDEXED` (shader model 6.6, a "resource heap"
+bound directly). A driver of 2023 has no such thing, so the pipeline is
+refused. Step C therefore starts one level earlier than planned: the resource
+heap must be translated to ordinary descriptor tables before the mesh shaders
+matter.
+
 ## Status
 
-`bary.rs`, the barrier translation and the pixel side of the barycentrics are
-real and tested. The other files of this folder are still a skeleton
-(`todo!()`), and nothing in the layer calls them yet.
+| Step | State |
+|---|---|
+| A, barriers | done: legacy transitions, verified on the card |
+| B, barycentrics | done: pixel side + geometry stage, verified on the card |
+| C, mesh shaders | started: the gate is open, the run reaches the pipelines |
+| D, ray tracing | not started (`LARP_ALLOW_NO_RT=1` for now) |
 
-The next wall after step A is the shader gate (`host::require_shader_caps`): the
-run stops there because the card has no mesh shaders and no `SV_Barycentrics`.
-Step B removes the second reason; step C (mesh shaders) removes the first.
+`bary.rs` and the barrier translation are real and tested. `mesh.rs`, `rt.rs`,
+`ram.rs` and `cache.rs` are still skeletons (`todo!()`).
 
 ## Try the idea today
 

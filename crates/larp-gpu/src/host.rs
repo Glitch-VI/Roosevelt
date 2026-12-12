@@ -2767,16 +2767,22 @@ fn require_shader_caps(device: &ID3D12Device) {
             missing_barycentrics,
             missing_mesh_shaders,
         } => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!(
-                "{}",
+            // The run goes on: this is the compat path (`crate::compat`).
+            // The barycentrics are already substituted (the pixel shader
+            // reads `BARY`, a geometry stage writes it); the mesh shaders
+            // are not yet, so a mesh pipeline is the wall the run stops at,
+            // and the log names it there (`pipeline::host`).
+            tracing::warn!(
+                "{} Running in compat mode: the substitutes in `crate::compat` stand in for the missing \
+                 capabilities. SV_Barycentrics is substituted (a geometry stage writes the weights); mesh shaders \
+                 are not yet, so a mesh pipeline is refused and named in the log.",
                 shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
             );
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device missing required shader capabilities");
+            if !missing_mesh_shaders {
+                // Only the barycentrics are missing, and they are in: the run
+                // loses nothing.
+                tracing::info!("host device: every shader capability the run needs is present or substituted");
             }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
         }
     }
 }
