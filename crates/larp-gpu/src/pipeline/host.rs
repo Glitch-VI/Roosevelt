@@ -902,7 +902,14 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                    // With `LARP_D3D12_DEBUG` on, the layer names the cause:
+                    // an `E_INVALIDARG` alone does not.
+                    match host.log_messages() {
+                        Some(messages) => {
+                            tracing::warn!(error = %e, ?shaders, %messages, "host pipeline: refused")
+                        }
+                        None => tracing::warn!(error = %e, ?shaders, "host pipeline: refused"),
+                    }
                     host.log_messages();
                     return None;
                 }
@@ -1547,6 +1554,143 @@ fn root_signature(
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
+    // Compat mode: a table for every register a translated program can name,
+    // appended after the layer's own parameters (so their indices do not
+    // move). D3D12 refuses a pipeline whose shader declares a resource no
+    // root parameter reaches, and the console's programs name registers the
+    // console's root signature never had: measured on the RX 580, the game's
+    // 87 compute programs are all refused without these tables and all made
+    // with them (`tools/compat-probe/src/bin/compute_probe.rs`).
+    let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::new();
+    let mut wide: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+    if crate::compat::COMPAT {
+        // What the layer's own tables already reach: two ranges in one root
+        // signature may not overlap the same register.
+        let mut covered: Vec<(u32, u32, u32)> = Vec::new();
+        for param in params {
+            if param.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
+                continue;
+            }
+            // SAFETY: a descriptor table's description points at the ranges
+            // the caller built and still owns.
+            let table = unsafe { param.Anonymous.DescriptorTable };
+            let Some(first) = (table.NumDescriptorRanges > 0).then_some(table.pDescriptorRanges) else {
+                continue;
+            };
+            // SAFETY: `NumDescriptorRanges` ranges start at `pDescriptorRanges`.
+            for range in unsafe { std::slice::from_raw_parts(first, table.NumDescriptorRanges as usize) } {
+                let count = if range.NumDescriptors == u32::MAX {
+                    256
+                } else {
+                    range.NumDescriptors
+                };
+                covered.push((
+                    range.RangeType.0 as u32,
+                    range.RegisterSpace,
+                    range.BaseShaderRegister + count.saturating_sub(1),
+                ));
+            }
+        }
+        // Every register a translated program may name, less those.
+        for space in [0u32, 1] {
+            for (kind, top) in [
+                (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 255u32),
+                (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 255),
+                (D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 13),
+            ] {
+
+                // A raw root descriptor of this kind, or root constants in
+                // the CBV space, occupy registers a table cannot share:
+                // leave that kind to them.
+                let occupied = params.iter().any(|param| match kind {
+                    D3D12_DESCRIPTOR_RANGE_TYPE_SRV => {
+                        param.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV
+                    }
+                    D3D12_DESCRIPTOR_RANGE_TYPE_UAV => {
+                        param.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV
+                    }
+                    _ => {
+                        param.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV
+                            || param.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
+                    }
+                });
+                if occupied {
+                    continue;
+                }
+                let mut free: Option<u32> = None;
+                for register in 0..=top {
+                    let taken = covered.iter().any(|(k, s, high)| {
+                        *k == kind.0 as u32 && *s == space && register <= *high
+                    });
+                    match (taken, free) {
+                        (false, None) => free = Some(register),
+                        (true, Some(first)) => {
+                            ranges.push(D3D12_DESCRIPTOR_RANGE1 {
+                                RangeType: kind,
+                                NumDescriptors: register - first,
+                                BaseShaderRegister: first,
+                                RegisterSpace: space,
+                                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+                                OffsetInDescriptorsFromTableStart: 0,
+                            });
+                            free = None;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(first) = free {
+                    ranges.push(D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: kind,
+                        NumDescriptors: top + 1 - first,
+                        BaseShaderRegister: first,
+                        RegisterSpace: space,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    });
+                }
+            }
+        }
+        // One table holding every range: a root signature has 64 dwords of
+        // budget and the layer's own parameters already use most of them.
+        if !ranges.is_empty() {
+            wide.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+    }
+    let mut all = params.to_vec();
+    all.extend(wide);
+    let params = all.as_slice();
+    if !ranges.is_empty() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            for (i, param) in params.iter().enumerate() {
+                if param.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
+                    continue;
+                }
+                // SAFETY: the description points at the ranges built above.
+                let table = unsafe { param.Anonymous.DescriptorTable };
+                for range in unsafe {
+                    std::slice::from_raw_parts(table.pDescriptorRanges, table.NumDescriptorRanges as usize)
+                } {
+                    tracing::info!(
+                        "root signature: param {i} type {} space {} base {} count {}",
+                        range.RangeType.0,
+                        range.RegisterSpace,
+                        range.BaseShaderRegister,
+                        range.NumDescriptors
+                    );
+                }
+            }
+        }
+    }
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {

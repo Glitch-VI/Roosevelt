@@ -326,6 +326,32 @@ So GTA VI does not run on this machine tonight, and no switch makes it. The
 honest summary: the layer's programs speak a language newer than the driver's
 (shader model 6.6 against 5.1). Everything we fixed sits above that wall.
 
+## The root signature must reach every register (12/12/2026)
+
+A second measurement, from `tools/compat-probe/src/bin/compute_probe.rs`, on
+all 87 translated compute programs of the game:
+
+| Root signature given to the pipeline | Created |
+|---|---|
+| no parameters, heap flags on | 0 |
+| no parameters, heap flags off | 0 |
+| a table that reaches `t`/`u` 0..255 and `b` 0..13 in spaces 0 and 1 | **87** |
+
+So the refusals were not about shader model, heap flags or ray tracing: D3D12
+refuses a pipeline whose shader declares a resource that no root parameter
+reaches, and the console's root signature never named the registers its
+bindless programs use (`t248`, `t252..255`, `u253` in space 1).
+
+`pipeline::host::root_signature` now appends, in compat mode, one table with
+every register the layer's own ranges do not already take. Two ranges may not
+overlap, and the layer's raw descriptors and root constants occupy registers a
+table cannot share, so those kinds are left to them.
+
+With that, no root signature is refused any more (before: every one was). The
+run reaches 47.9 fps with 3 draws a frame and no draw dropped for a missing
+pipeline, but the picture is still black: 898 pipelines are refused, and the
+draws that matter are mesh-shader pipelines, which this card has no tier for.
+
 ## Status
 
 | Step | State |

@@ -2648,6 +2648,29 @@ pub(crate) fn heap_indexing() -> bool {
     HEAP_INDEXING.load(Ordering::Relaxed)
 }
 
+/// The highest shader model the device answers for.
+///
+/// `D3D12_FEATURE_DATA_SHADER_MODEL::HighestShaderModel` is an input and an
+/// output: the driver answers with the highest model it supports that is not
+/// above the one the caller names. Asking for 5.1 therefore always answers
+/// 5.1, which is not a measurement. This asks for the newest model this build
+/// knows.
+pub(crate) fn highest_shader_model(device: &ID3D12Device) -> Option<D3D_SHADER_MODEL> {
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_7,
+    };
+    // SAFETY: a plain query into a struct of its size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            (&raw mut model).cast(),
+            size_of_val(&model) as u32,
+        )
+    }
+    .ok()?;
+    Some(model.HighestShaderModel)
+}
+
 /// Whether the device supports `SV_Barycentrics`
 /// (`D3D12_OPTIONS3.BarycentricsSupported`), `None` if the query fails.
 pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
@@ -3545,30 +3568,19 @@ fn host_barriers(device: &ID3D12Device) {
             options.EnhancedBarriersSupported.as_bool()
         );
     }
-    // A descriptor heap bound directly is shader model 6.6: without it the
-    // root signatures keep the flags off (`pipeline::host::root_signature`).
-    let heap_indexing = mesh_shaders_supported(device) == Some(true);
+    // A descriptor heap bound directly is shader model 6.6, a part of the
+    // model itself and not of any tier.
+    let model = highest_shader_model(device);
+    let heap_indexing = model.is_some_and(|model| model.0 >= D3D_SHADER_MODEL_6_6.0);
     HEAP_INDEXING.store(heap_indexing, Ordering::Relaxed);
     // What the driver says about shader model and the features the
     // translated programs ask for, in one line: the run's ceiling.
-    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_5_1 };
-    let read_model = unsafe {
-        device
-            .CheckFeatureSupport(
-                D3D12_FEATURE_SHADER_MODEL,
-                (&raw mut model).cast(),
-                size_of_val(&model) as u32,
-            )
-            .is_ok()
+    let shader_model = match model {
+        Some(model) => format!("{}.{}", model.0 >> 4, model.0 & 0xf),
+        None => "unreadable".to_owned(),
     };
     tracing::info!(
-        shader_model = format_args!(
-            "{}.{} (raw {:#x})",
-            (model.HighestShaderModel.0 as u32) >> 4,
-            (model.HighestShaderModel.0 as u32) & 0xf,
-            model.HighestShaderModel.0
-        ),
-        queried = read_model,
+        shader_model,
         heap_indexing,
         mesh_shaders = mesh_shaders_supported(device) == Some(true),
         "host device: the driver's shader ceiling"
