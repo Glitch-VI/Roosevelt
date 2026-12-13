@@ -3595,8 +3595,8 @@ impl<'a> Lower<'a> {
                     | Op::Or
                     | Op::Xor
             );
-            if prefix.is_none() && reducible && self.all_lanes(self.cur_ir) {
-                return Ok(self.half_reduce(c, op, arg, ty, float));
+            if prefix.is_none() && reducible {
+                return Ok(self.half_reduce(c, op, arg, ty, float, ident));
             }
             self.half_ok = false;
         }
@@ -6804,11 +6804,28 @@ impl<'a> Lower<'a> {
     /// with its partner's, so at the last step every lane of the half holds the half's
     /// result, and the other half holds its own. Every lane of the host wave must run: a
     /// lane that sits in another block holds something else, and its partner would read it.
-    fn half_reduce(&mut self, c: usize, op: super::wave::Op, x: V, ty: super::bitcode::Ty, float: bool) -> V {
+    fn half_reduce(
+        &mut self,
+        c: usize,
+        op: super::wave::Op,
+        x: V,
+        ty: super::bitcode::Ty,
+        float: bool,
+        ident: u32,
+    ) -> V {
         use super::wave::Op;
         let sfx = if float { "f32" } else { "i32" };
         let lane = self.lane_index();
         let half = self.half_of();
+        // The lanes of this half that run: a partner that does not run holds
+        // whatever its own block left, so its value is replaced by the
+        // operation's identity (`ident`, the console's own).
+        let yes = self.s.m.bool(true);
+        let active = self.ballot_half(c, yes);
+        let id = self.s.m.i32(ident);
+        let id = if float { self.as_float(id) } else { id };
+        let one = self.s.m.i32(1);
+        let zero = self.s.m.i32(0);
         let mut acc = x;
         for d in [16u32, 8, 4, 2, 1] {
             let k = self.s.m.i32(d);
@@ -6816,6 +6833,10 @@ impl<'a> Lower<'a> {
             let host = self.s.m.bin(c, Bin::Or, partner, half);
             self.s.flags |= flags::WAVE_OPS;
             let y = self.s.op(c, &format!("waveReadLaneAt.{sfx}"), Attr::NoUnwind, ty, 117, &[acc, host]);
+            let bit = self.s.m.bin(c, Bin::LShr, active, partner);
+            let bit = self.s.m.bin(c, Bin::And, bit, one);
+            let runs = self.s.m.cmp(c, pred::NE, bit, zero);
+            let y = self.s.m.select(c, runs, y, id);
             acc = match op {
                 Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, acc, y),
                 Op::And => self.s.m.bin(c, Bin::And, acc, y),
