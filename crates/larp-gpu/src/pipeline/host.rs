@@ -865,6 +865,10 @@ impl HostPipeline {
                 return None;
             }
         };
+        // The serialised signature a refusal is written from
+        // (`super::refused`), before `places` is appended: the probe makes a
+        // root signature of those bytes alone. Copied only with the switch on.
+        let refusal_root = super::refused::on().then(|| root_blob.clone());
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
@@ -911,6 +915,15 @@ impl HostPipeline {
                         None => tracing::warn!(error = %e, ?shaders, "host pipeline: refused"),
                     }
                     host.log_messages();
+                    // With `LARP_DUMP_REFUSED` on: what was refused, for
+                    // `tools/compat-probe`'s `refusal_scan` to ask the layer
+                    // about beside the game.
+                    if let Some(root) = refusal_root.as_deref() {
+                        let stage = dxil(0);
+                        if !stage.is_empty() {
+                            super::refused::write(&format!("{shaders:?}"), "kind=compute", root, &[("compute", stage)]);
+                        }
+                    }
                     return None;
                 }
             };
@@ -1110,6 +1123,34 @@ impl HostPipeline {
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
+                if let Some(root) = refusal_root.as_deref() {
+                    let bytes = |bc: D3D12_SHADER_BYTECODE| -> Option<&[u8]> {
+                        if bc.BytecodeLength == 0 || bc.pShaderBytecode.is_null() {
+                            return None;
+                        }
+                        // SAFETY: the description's stages point at the
+                        // translations this pipeline was given, alive here.
+                        Some(unsafe { std::slice::from_raw_parts(bc.pShaderBytecode.cast::<u8>(), bc.BytecodeLength as usize) })
+                    };
+                    let mut stages: Vec<(&str, &[u8])> = Vec::new();
+                    for (label, bc) in [("vertex", desc.VS), ("pixel", desc.PS), ("geometry", desc.GS)] {
+                        stages.extend(bytes(bc).map(|b| (label, b)));
+                    }
+                    let formats = (0..desc.NumRenderTargets.min(8) as usize)
+                        .map(|i| desc.RTVFormats[i].0.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let text = format!(
+                        "kind=graphics rtv={} formats={} dsv={} samples={} quality={} topology={}",
+                        desc.NumRenderTargets,
+                        formats,
+                        desc.DSVFormat.0,
+                        desc.SampleDesc.Count,
+                        desc.SampleDesc.Quality,
+                        desc.PrimitiveTopologyType.0,
+                    );
+                    super::refused::write(&format!("{shaders:?}"), &text, root, &stages);
+                }
                 return None;
             }
         };
