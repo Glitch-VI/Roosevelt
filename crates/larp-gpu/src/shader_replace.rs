@@ -156,6 +156,9 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
+    /// The wave sizes its code declares (`PSV0`): the narrowest and the widest, 0 and
+    /// `u32::MAX` for none ([`wave_mismatch`]).
+    waves: (u32, u32),
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -759,6 +762,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let waves = waves(&c)?;
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -769,6 +773,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         bytes,
         digest_set,
         bindings,
+        waves,
         views: Vec::new(),
         heap: false,
         interface: None,
@@ -810,6 +815,75 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
             })
         })
         .collect()
+}
+
+/// The wave sizes a container's code declares: `PSV0`'s runtime info, at words 16 and 20, the
+/// narrowest and the widest wave the code runs in (0 and `u32::MAX` for none).
+fn waves(c: &Container) -> Result<(u32, u32), String> {
+    let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its wave sizes cannot be read")?.data;
+    let word = |at: usize| {
+        psv.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .ok_or_else(|| "a PSV0 part cut short".to_owned())
+    };
+    let info = word(0)? as usize;
+    Ok((word(4 + info + 16)?, word(4 + info + 20)?))
+}
+
+/// Why a host of `host_min`..`host_max` lanes cannot run code that declares the wave sizes
+/// `declared` (narrowest, widest): `None` when it can.
+///
+/// D3D12 refuses a shader that asks for a wave size the device does not have:
+/// `CreateComputeShader: Shader wants wave lane count of 32 but minimum wave lane count for
+/// device is 64`. Such a program's replacement is not used; the translation is, which
+/// declares waves the host runs.
+fn wave_mismatch(declared: (u32, u32), host_min: u32, host_max: u32) -> Option<String> {
+    let (lo, hi) = declared;
+    if lo <= host_max && hi >= host_min {
+        return None;
+    }
+    let declared = if lo == hi {
+        format!("waves of {lo} lanes")
+    } else {
+        format!("waves of {lo} to {hi} lanes")
+    };
+    let host = if host_min == host_max {
+        format!("waves of {host_min} lanes")
+    } else {
+        format!("waves of {host_min} to {host_max} lanes")
+    };
+    Some(format!("it declares {declared}, the host runs {host}"))
+}
+
+/// Whether the replacement `file` of program `hash` of `stage` is refused because the host's
+/// waves are not the sizes its code declares ([`wave_mismatch`]). Said once per file: every
+/// pipeline that uses the program asks again. Nothing is refused before the host's waves are
+/// known (`open` reads the folder before the device is made).
+fn wave_refused(hash: &str, stage: &str, file: &File) -> bool {
+    let (min, max) = (larp_shader::emit::host_min_wave(), larp_shader::emit::host_max_wave());
+    if max == 0 {
+        return false;
+    }
+    let Some(why) = wave_mismatch(file.waves, min, max) else {
+        return false;
+    };
+    REFUSED.fetch_add(1, Relaxed);
+    static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    let said = SAID.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let first = said
+        .lock()
+        .map(|mut said| said.insert(file.path.clone()))
+        .unwrap_or(true);
+    if first {
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: {why}; the translation is used"
+        );
+    }
+    true
 }
 
 /// Whether the host's root signature declares register `register` of
@@ -1041,6 +1115,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    // A replacement made for waves of 32 lanes cannot run on a host whose narrowest wave is
+    // wider: the device refuses the pipeline. The translation declares waves the host runs.
+    if wave_refused(hash, stage, file) {
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1152,6 +1231,9 @@ pub fn untranslated(hash: &str, stage: &str) {
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(hash, stage)?;
     let f = file.interface.as_ref()?;
+    if wave_refused(hash, stage, file) {
+        return None;
+    }
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(hash, stage, file = %file.path.display(), "shader replacement refused: {why}");
@@ -1278,7 +1360,25 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{NvidiaShadowPolicy, nvidia_shadow_policy, wave_mismatch};
+
+    #[test]
+    fn a_replacement_is_refused_only_when_the_host_has_no_wave_size_it_declares() {
+        // A replacement compiled with [WaveSize(32)]: one size, 32.
+        assert!(wave_mismatch((32, 32), 64, 64).is_some(), "32 on a 64-only host");
+        assert!(wave_mismatch((32, 32), 32, 32).is_none(), "32 on a 32-only host");
+        assert!(wave_mismatch((32, 32), 32, 64).is_none(), "32 where both sizes run");
+        // No declaration (`PSV0` 0 and u32::MAX): any wave size is fine.
+        assert!(wave_mismatch((0, u32::MAX), 64, 64).is_none());
+        assert!(wave_mismatch((0, u32::MAX), 32, 64).is_none());
+        // 64 where only 32-lane waves run, as on NVIDIA.
+        let why = wave_mismatch((64, 64), 32, 32).expect("64 on a 32-only host");
+        assert_eq!(why, "it declares waves of 64 lanes, the host runs waves of 32 lanes");
+        assert_eq!(
+            wave_mismatch((32, 32), 64, 64).expect("32 on a 64-only host"),
+            "it declares waves of 32 lanes, the host runs waves of 64 lanes"
+        );
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {

@@ -179,8 +179,14 @@ pub fn run(
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
+    if let Some(n) = host_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
         larp_shader::emit::set_host_max_wave(n);
+    }
+    // `LARP_HOST_MIN_WAVE=64`: translate as for a host whose narrowest wave is
+    // 64 lanes (this card): a console compute program of waves of 32 is made
+    // half-local instead of declaring a size the device refuses.
+    if let Some(n) = host_wave_from_env(std::env::var("LARP_HOST_MIN_WAVE").ok().as_deref()) {
+        larp_shader::emit::set_host_min_wave(n);
     }
     let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
         let s = v.trim();
@@ -826,27 +832,27 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Parses the `LARP_HOST_MAX_WAVE` override. Trim shell-added whitespace,
-/// as other LARP switches do.
-fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
+/// Parses the `LARP_HOST_MAX_WAVE` and `LARP_HOST_MIN_WAVE` overrides. Trim
+/// shell-added whitespace, as other LARP switches do.
+fn host_wave_from_env(value: Option<&str>) -> Option<u32> {
     value.and_then(|value| value.trim().parse().ok())
 }
 
 #[cfg(test)]
 mod host_max_wave_tests {
-    use super::host_max_wave_from_env;
+    use super::host_wave_from_env;
 
     #[test]
     fn host_max_wave_accepts_shell_whitespace() {
-        assert_eq!(host_max_wave_from_env(Some("32 ")), Some(32));
-        assert_eq!(host_max_wave_from_env(Some(" 64\n")), Some(64));
-        assert_eq!(host_max_wave_from_env(Some("\t32\r\n")), Some(32));
+        assert_eq!(host_wave_from_env(Some("32 ")), Some(32));
+        assert_eq!(host_wave_from_env(Some(" 64\n")), Some(64));
+        assert_eq!(host_wave_from_env(Some("\t32\r\n")), Some(32));
     }
 
     #[test]
     fn host_max_wave_ignores_missing_or_invalid_values() {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
-            assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
+            assert_eq!(host_wave_from_env(value), None, "{value:?}");
         }
     }
 }

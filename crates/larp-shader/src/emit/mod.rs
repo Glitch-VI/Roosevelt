@@ -125,8 +125,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_float_bits, host_min_wave, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_min_wave,
-    set_host_nvidia,
+    host_float_bits, host_max_wave, host_min_wave, host_nvidia, host_uses_wave32, set_host_max_wave,
+    set_host_min_wave, set_host_nvidia,
 };
 pub use lower::rayquery::{
     host_ray_mode, set_host_ray_mode, set_soft_structures, soft_structures, RayMode, SOFT_MAX_TRIANGLES,

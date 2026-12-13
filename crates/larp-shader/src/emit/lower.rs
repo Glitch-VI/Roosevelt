@@ -638,6 +638,8 @@ struct Lower<'a> {
     /// Whether every cross-lane operation of a [`Self::half_wave`] program is one this
     /// translation makes half-local: a reduction ([`Self::shape`]) says it is not.
     half_ok: bool,
+    /// What kept the declared wave size when [`Self::half_ok`] is false ([`note_wave`]).
+    half_why: &'static str,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -2423,6 +2425,11 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The widest wave the host runs ([`set_host_max_wave`]); 0 before the device is known.
+pub fn host_max_wave() -> u32 {
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The narrowest wave the host GPU runs (`WaveLaneCountMin`); 0: not known.
 ///
 /// A console program written for waves of 32 lanes cannot declare that size on a card whose
@@ -2438,6 +2445,28 @@ pub fn set_host_min_wave(lanes: u32) {
 /// The narrowest wave the host runs ([`set_host_min_wave`]).
 pub fn host_min_wave() -> u32 {
     HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One line in the log for a translation that declares a wave size the host cannot run
+/// (`diagnostics` builds): the program's hash, the size it declares, and the state that kept
+/// it, so the refusal the device gives later names its cause. A program is named once per
+/// process (the forms of one program are tried several times).
+fn note_wave(hash: u64, wave: u32, console_wave64: bool, half_wave: bool, half_ok: bool, why: &str) {
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
+    static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    let said = SAID.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let Ok(mut said) = said.lock() else { return };
+    if !said.insert(hash) {
+        return;
+    }
+    eprintln!(
+        "WAVE {hash:016x}: declares a wave of {wave} lanes (console wave64 {console_wave64}, half wave \
+         {half_wave}, half ok {half_ok}, host narrowest wave {}): {why}",
+        host_min_wave(),
+    );
 }
 
 thread_local! {
@@ -3202,6 +3231,7 @@ impl<'a> Lower<'a> {
             exchange,
             half_wave: x.native.stage == HwStage::Cs && !x.native.wave64 && host_min_wave() > 32,
             half_ok: true,
+            half_why: "",
             clane: None,
             pair: None,
             halves,
@@ -3513,6 +3543,7 @@ impl<'a> Lower<'a> {
             // yet: the program keeps its declared wave size, and the device refuses it
             // rather than running it wrong)
             self.half_ok = false;
+            self.half_why = "a reduction of a 64-bit value";
         }
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
@@ -3599,6 +3630,13 @@ impl<'a> Lower<'a> {
                 return Ok(self.half_reduce(c, op, arg, ty, float, ident));
             }
             self.half_ok = false;
+            self.half_why = if prefix.is_some() {
+                "a wave prefix"
+            } else if reducible {
+                "a wave reduction the host wave does not run in full"
+            } else {
+                "a wave reduction of a kind this form does not make half-local"
+            };
         }
         let r = match (op, prefix) {
             (Op::AddU | Op::AddF, Some(inclusive)) => {
@@ -4016,6 +4054,27 @@ impl<'a> Lower<'a> {
         // runs it at its own (64). A program with a reduction this translation cannot make
         // half-local keeps 32, and the device refuses it rather than running it wrong.
         let wave_size = if self.half_wave && self.half_ok { None } else { self.s.wave_size };
+        // Which size the translation declares, and why, where a host whose narrowest wave is
+        // wider cannot run it ([`note_wave`]).
+        if let Some(32) = wave_size.filter(|&w| w == 32) {
+            if host_min_wave() > 32 {
+                let why = if !self.half_wave {
+                    "the console program is not a compute one of waves of 32"
+                } else if self.half_ok {
+                    "the declared size was kept"
+                } else {
+                    self.half_why
+                };
+                note_wave(
+                    super::by_hash::current_hash(),
+                    32,
+                    self.x.native.wave64,
+                    self.half_wave,
+                    self.half_ok,
+                    why,
+                );
+            }
+        }
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
