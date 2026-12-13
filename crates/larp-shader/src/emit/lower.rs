@@ -631,6 +631,13 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// A console compute program of waves of 32 on a host whose narrowest wave is 64: two
+    /// console waves share a host wave, and every cross-lane operation stays inside its own
+    /// half ([`Self::half_of`]).
+    half_wave: bool,
+    /// Whether every cross-lane operation of a [`Self::half_wave`] program is one this
+    /// translation makes half-local: a reduction ([`Self::shape`]) says it is not.
+    half_ok: bool,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -2416,6 +2423,23 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The narrowest wave the host GPU runs (`WaveLaneCountMin`); 0: not known.
+///
+/// A console program written for waves of 32 lanes cannot declare that size on a card whose
+/// narrowest wave is 64: D3D12 refuses the pipeline (`CreateComputeShader: Shader wants wave
+/// lane count of 32 but minimum wave lane count for device is 64`).
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets the narrowest wave the host runs ([`host_min_wave`]).
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The narrowest wave the host runs ([`set_host_min_wave`]).
+pub fn host_min_wave() -> u32 {
+    HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3176,6 +3200,8 @@ impl<'a> Lower<'a> {
             lane_batch: HashMap::new(),
             own_bits,
             exchange,
+            half_wave: x.native.stage == HwStage::Cs && !x.native.wave64 && host_min_wave() > 32,
+            half_ok: true,
             clane: None,
             pair: None,
             halves,
@@ -3482,6 +3508,11 @@ impl<'a> Lower<'a> {
     /// this host wave's.
     fn shape(&mut self, shape: super::wave::Shape, own: bool) -> Result<V, Why> {
         use super::wave::{Op, Shape};
+        if self.half_wave && matches!(shape, Shape::Active(..) | Shape::ActiveF64(..)) {
+            // (a reduction over the console's 32 lanes is not half-local yet: the program keeps
+            // its declared wave size, and the device refuses it instead of running it wrong)
+            self.half_ok = false;
+        }
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
             Shape::Value(v) => return self.i32_of(v),
@@ -3954,7 +3985,11 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
-        let wave_size = self.s.wave_size;
+        // A console compute program of waves of 32 on a host whose narrowest wave is 64: its
+        // cross-lane work is made half-local above, so it declares no wave size and the driver
+        // runs it at its own (64). A program with a reduction this translation cannot make
+        // half-local keeps 32, and the device refuses it rather than running it wrong.
+        let wave_size = if self.half_wave && self.half_ok { None } else { self.s.wave_size };
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
@@ -4990,11 +5025,16 @@ impl<'a> Lower<'a> {
                 let bit = bit?;
                 let i32t = self.s.t.i32;
                 let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let r = self
-                    .s
-                    .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
-                self.s.flags |= flags::WAVE_OPS;
-                let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
+                let mut xy = if self.half_wave {
+                    // this half's 32 bits in the low dword, the upper half's bits 0
+                    let bits = self.ballot_half(at, bit);
+                    let z = self.s.m.i32(0);
+                    (bits, z)
+                } else {
+                    let r = self.s.op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+                    self.s.flags |= flags::WAVE_OPS;
+                    (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1))
+                };
                 if self.exchange.is_some() {
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
                     let b = self.def_block.get(&lo).copied();
@@ -5884,8 +5924,8 @@ impl<'a> Lower<'a> {
         };
         let bit = self.boolean(m, at)?;
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
-        let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
-        self.s.flags |= flags::WAVE_OPS;
+        let _ = i1t;
+        let some = self.half_any(at, bit);
         if !self.exchange.as_ref().is_some_and(|e| !e.1) {
             return Ok(some);
         }
@@ -5909,10 +5949,7 @@ impl<'a> Lower<'a> {
             // the lanes here, and "every lane's bit is clear" is true of the others anyway.
             let c = self.cur;
             let mine = self.boolean(when, c)?;
-            let i1t = self.s.t.i1;
-            self.s.flags |= flags::WAVE_OPS;
-            let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
-            return Ok(self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]));
+            return Ok(if any { self.half_any(c, mine) } else { self.half_all(c, mine) });
         }
         if self.local || !self.exchange.as_ref().is_some_and(|e| !e.1) {
             return Err(WHY);
@@ -5933,8 +5970,8 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Xor, mine, t)
         };
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
-        let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
-        self.s.flags |= flags::WAVE_OPS;
+        let _ = i1t;
+        let some = self.half_any(c, set);
         let some = self.s.m.cast(c, Cast::ZExt, some, i32t);
         let (lo, hi) = self.exchange_halves(c, some);
         let c = self.cur;
@@ -6063,8 +6100,8 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bool(true);
         let stays = self.s.m.bin(at, Bin::Xor, leaves, t);
         let i1t = self.s.t.i1;
-        let mut some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[stays]);
-        self.s.flags |= flags::WAVE_OPS;
+        let _ = i1t;
+        let mut some = self.half_any(at, stays);
         // At an early-out a gone wave ends, as the console's does, and walks nothing of the
         // region. Every lane of the host wave must be at the branch together for its answer
         // to speak for all of them. (A branch whose block closes a loop keeps its iteration
@@ -6736,6 +6773,66 @@ impl<'a> Lower<'a> {
         if self.x.native.wave64 { 64 } else { 32 }
     }
 
+    /// This lane's index in the host's wave (0..63), made in the entry block.
+    fn host_lane(&mut self) -> V {
+        let e = self.s.entry;
+        self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
+    }
+
+    /// Which half of the host wave this lane is in, in [`Lower::half_wave`] programs: 0 in the
+    /// lower half (the first console wave), 1 in the upper. Elsewhere 0.
+    fn half_of(&mut self) -> V {
+        if !self.half_wave {
+            return self.s.m.i32(0);
+        }
+        let e = self.s.entry;
+        let lane = self.host_lane();
+        let k = self.s.m.i32(32);
+        self.s.m.bin(e, Bin::And, lane, k)
+    }
+
+    /// The 32 bits of this lane's half of the wave, from a ballot of `bit`: the bits of the
+    /// other half are 0.
+    fn ballot_half(&mut self, c: usize, bit: V) -> V {
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        self.s.flags |= flags::WAVE_OPS;
+        let lo = self.s.m.extract(c, r, 0);
+        let hi = self.s.m.extract(c, r, 1);
+        let h = self.half_of();
+        let z = self.s.m.i32(0);
+        let upper = self.s.m.cmp(c, pred::NE, h, z);
+        self.s.m.select(c, upper, hi, lo)
+    }
+
+    /// Whether some lane of this lane's half has `bit` ([`Self::ballot_half`]).
+    fn half_any(&mut self, c: usize, bit: V) -> V {
+        if !self.half_wave {
+            let i1t = self.s.t.i1;
+            self.s.flags |= flags::WAVE_OPS;
+            return self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
+        }
+        let bits = self.ballot_half(c, bit);
+        let z = self.s.m.i32(0);
+        self.s.m.cmp(c, pred::NE, bits, z)
+    }
+
+    /// Whether every lane of this lane's half that runs has `bit`
+    /// ([`Self::ballot_half`]): the bits of the half's running lanes are its own ballot.
+    fn half_all(&mut self, c: usize, bit: V) -> V {
+        if !self.half_wave {
+            let i1t = self.s.t.i1;
+            self.s.flags |= flags::WAVE_OPS;
+            return self.s.op(c, "waveAllTrue", Attr::NoUnwind, i1t, 114, &[bit]);
+        }
+        let bits = self.ballot_half(c, bit);
+        let yes = self.s.m.bool(true);
+        let running = self.ballot_half(c, yes);
+        let both = self.s.m.bin(c, Bin::And, bits, running);
+        self.s.m.cmp(c, pred::EQ, both, running)
+    }
+
     fn lane_index(&mut self) -> V {
         if self.s.mesh.is_some() {
             // The console's lane: mesh code reads no other lanes, so host
@@ -6743,6 +6840,13 @@ impl<'a> Lower<'a> {
             let f = self.mesh_thread();
             let m = self.s.m.i32(self.wave() - 1);
             return self.s.m.bin(self.s.entry, Bin::And, f, m);
+        }
+        if self.half_wave {
+            // the console's lane: 0..31, whatever half of the host wave this lane is in
+            let e = self.s.entry;
+            let lane = self.host_lane();
+            let k = self.s.m.i32(31);
+            return self.s.m.bin(e, Bin::And, lane, k);
         }
         self.s.op(
             self.cur,
@@ -6752,6 +6856,18 @@ impl<'a> Lower<'a> {
             111,
             &[],
         )
+    }
+
+    /// What lane 0 holds in this lane's console wave: in a [`Lower::half_wave`] program, the
+    /// first lane of this lane's half of the host wave.
+    fn read_lane_first(&mut self, c: usize, x: V) -> V {
+        if !self.half_wave {
+            self.s.flags |= flags::WAVE_OPS;
+            return self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, self.s.t.i32, 118, &[x]);
+        }
+        let h = self.half_of();
+        self.s.flags |= flags::WAVE_OPS;
+        self.s.op(c, "waveReadLaneAt.i32", Attr::NoUnwind, self.s.t.i32, 117, &[x, h])
     }
 
     /// `x` of lane `src` (in this lane's quad) through quad reads, whose
@@ -6977,7 +7093,8 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         self.s.flags |= flags::WAVE_OPS;
-        let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        let _ = i32t;
+        let first = self.read_lane_first(c, x);
         let Some(g) = guard else {
             return (first, self.s.m.bool(true));
         };
@@ -7003,8 +7120,19 @@ impl<'a> Lower<'a> {
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
+        let c = self.cur;
+        let lane = if self.half_wave {
+            // the console wave's lane, in this lane's half of the host wave
+            let k = self.s.m.i32(31);
+            let own = self.s.m.bin(c, Bin::And, lane, k);
+            let h = self.half_of();
+            self.s.m.bin(c, Bin::Or, own, h)
+        } else {
+            lane
+        };
+        self.s.flags |= flags::WAVE_OPS;
         self.s.op(
-            self.cur,
+            c,
             "waveReadLaneAt.i32",
             Attr::NoUnwind,
             self.s.t.i32,

@@ -29,8 +29,88 @@
 //! ```
 
 use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
+
+/// How a program's inline ray queries are answered.
+///
+/// The translator knows, when it runs, what the host device can do
+/// (`larp-gpu` sets this once, from the device's ray-tracing tier).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RayMode {
+    /// The host's own ray query (`dx.op.rayQuery_*`): a device with DXR 1.1.
+    Hardware,
+    /// Every query misses: no structure is walked, no `dx.op.rayQuery_*` is
+    /// emitted, and no structure is bound. This is the "empty ray" substitute
+    /// of a card without ray tracing (`larp-gpu`'s `compat::rt`): shadows are
+    /// absent and reflections show the sky, but the programs build and run.
+    ///
+    /// A site with a candidate body keeps its loop: `Proceed` says "no
+    /// candidate", so the body never runs and the loop leaves at once.
+    Miss,
+    /// The program walks a structure of our own, in plain shader code
+    /// ([`Lower::soft_trace`]): the buffer `larp-gpu`'s `rt` binds at the
+    /// structure slot holds a header, our nodes and our triangles
+    /// (`compat::rt`). A ray tests the root box and then every triangle,
+    /// keeping the nearest hit; an any-hit ray stops at the first. No
+    /// `dx.op.rayQuery_*` and no structure view is used.
+    ///
+    /// A site with a candidate body is answered as a miss: the body's loop
+    /// needs a query that survives across blocks, which this mode does not
+    /// have yet.
+    Software,
+}
+
+static RAY_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// The header of the structure buffer the shader reads: this many dwords, then the nodes.
+pub const SOFT_HEADER_DWORDS: u32 = 4;
+/// Dwords of one node in the structure buffer: six floats of box, two words.
+pub const SOFT_NODE_DWORDS: u32 = 8;
+/// Dwords of one triangle in the structure buffer: nine floats, two ids.
+pub const SOFT_TRIANGLE_DWORDS: u32 = 11;
+/// The most triangles the shader walks for one ray. A structure over it is answered as a
+/// miss: the walk is linear, so the limit is the point where a frame still ends.
+pub const SOFT_MAX_TRIANGLES: u32 = 1024;
+
+/// Says how the host answers the title's ray queries ([`RayMode`]).
+///
+/// Set once at startup by `larp-gpu`, before any program is translated: the
+/// mode changes the emitted program, so it belongs to what a kept translation
+/// was made with.
+pub fn set_host_ray_mode(mode: RayMode) {
+            let code = match mode {
+            RayMode::Hardware => 0,
+            RayMode::Miss => 1,
+            RayMode::Software => 2,
+        };
+    RAY_MODE.store(code, Ordering::Relaxed);
+}
+
+/// Whether the layer has a structure of ours to walk ([`set_soft_structures`]).
+static SOFT_STRUCTURES: AtomicBool = AtomicBool::new(false);
+
+/// Tells the translator whether `larp-gpu`'s `rt` has built a structure of ours: until it
+/// has, a software query has nothing to walk and answers as a miss ([`RayMode::Miss`]),
+/// instead of reading a buffer that holds no triangle.
+pub fn set_soft_structures(built: bool) {
+    SOFT_STRUCTURES.store(built, Ordering::Relaxed);
+}
+
+/// Whether a structure of ours was built ([`set_soft_structures`]).
+pub fn soft_structures() -> bool {
+    SOFT_STRUCTURES.load(Ordering::Relaxed)
+}
+
+/// How the host answers the title's ray queries ([`set_host_ray_mode`]).
+pub fn host_ray_mode() -> RayMode {
+    match RAY_MODE.load(Ordering::Relaxed) {
+        1 => RayMode::Miss,
+        2 => RayMode::Software,
+        _ => RayMode::Hardware,
+    }
+}
 
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
 /// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
@@ -58,6 +138,45 @@ struct Ray {
     ray: [V; 8],
 }
 
+/// What the software walk kept: the nearest triangle, and where the ray met it.
+#[derive(Debug, Clone, Copy)]
+struct SoftHit {
+    hit: V,
+    t: V,
+    /// The barycentrics the console's walk calls I and J.
+    u: V,
+    v: V,
+    /// 0xFE for the triangle's front face, 0xFF for its back ([`Lower::hit_kind`]).
+    front: V,
+    instance_id: V,
+    instance_index: V,
+    geometry: V,
+    primitive: V,
+}
+
+fn sub3(m: &mut crate::emit::bitcode::Module, b: usize, a: [V; 3], c: [V; 3]) -> [V; 3] {
+    [m.bin(b, Bin::Sub, a[0], c[0]), m.bin(b, Bin::Sub, a[1], c[1]), m.bin(b, Bin::Sub, a[2], c[2])]
+}
+
+fn cross3(m: &mut crate::emit::bitcode::Module, b: usize, a: [V; 3], c: [V; 3]) -> [V; 3] {
+    let pairs = [(1usize, 2usize), (2, 0), (0, 1)];
+    let mut out = [a[0]; 3];
+    for (k, (i, j)) in pairs.iter().enumerate() {
+        let p = m.bin(b, Bin::Mul, a[*i], c[*j]);
+        let q = m.bin(b, Bin::Mul, a[*j], c[*i]);
+        out[k] = m.bin(b, Bin::Sub, p, q);
+    }
+    out
+}
+
+fn dot3(m: &mut crate::emit::bitcode::Module, b: usize, a: [V; 3], c: [V; 3]) -> V {
+    let x = m.bin(b, Bin::Mul, a[0], c[0]);
+    let y = m.bin(b, Bin::Mul, a[1], c[1]);
+    let z = m.bin(b, Bin::Mul, a[2], c[2]);
+    let sum = m.bin(b, Bin::Add, x, y);
+    m.bin(b, Bin::Add, sum, z)
+}
+
 /// The query of a site with a candidate body, from its trace at E to its committed hit at
 /// X' ([`Kind::Trace`]).
 pub(super) struct OpenQuery {
@@ -79,6 +198,16 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         SYNTHETIC_HITS.set(SYNTHETIC_HITS.get() + 1);
         let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
+        match host_ray_mode() {
+            RayMode::Hardware => {}
+            RayMode::Miss => return self.ray_miss(inst, b, i, s, site),
+            // (with no structure built there is nothing to walk: the query answers as a miss)
+            RayMode::Software if s.kind == Kind::Query && soft_structures() => {
+                return self.query_software(inst, b, i, s, site)
+            }
+            // (a candidate body's loop is not walked in software mode: it is a miss)
+            RayMode::Software => return self.ray_miss(inst, b, i, s, site),
+        }
         match s.kind {
             Kind::Init => {
                 let zero = self.s.m.i32(0);
@@ -104,6 +233,316 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The query of site `s` answered without a walk ([`RayMode::Miss`]): the outputs keep
+    /// the value they had at E and say "miss", and a site with a candidate body has no
+    /// candidate.
+    fn ray_miss(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        match s.kind {
+            Kind::Init => {
+                let zero = self.s.m.i32(0);
+                for k in 0..SPARES {
+                    self.write_placed(inst, Reg::V(s.spare + k), zero, None);
+                }
+                Ok(())
+            }
+            Kind::Query | Kind::Committed => {
+                let guard = self.guard(b, i)?;
+                let zero = self.s.m.i32(0);
+                for &(reg, meaning) in site.outputs {
+                    let v = match meaning {
+                        // The value the register held at E, as a query that missed gives it.
+                        Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ => {
+                            let entry = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                            self.i32_of(entry)?
+                        }
+                        Meaning::Hit | Meaning::Instance | Meaning::Zero | Meaning::T => zero,
+                    };
+                    self.write_placed(inst, Reg::V(reg), v, guard);
+                }
+                Ok(())
+            }
+            Kind::Proceed => {
+                let zero = self.s.m.i32(0);
+                self.write_placed(inst, s.proceed(), zero, None);
+                Ok(())
+            }
+            // Nothing traced: there is no candidate to commit, and the ray's registers are
+            // the ones E had.
+            Kind::Trace | Kind::Candidate | Kind::Commit => Ok(()),
+        }
+    }
+
+    /// The query of site `s` walked in our own code ([`RayMode::Software`]): the guard's
+    /// lanes read the structure buffer the layer binds and keep the nearest triangle.
+    fn query_software(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
+        let guard = self.guard(b, i)?;
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, .. } = self.site_ray(inst, s, site, false)?;
+        let gate = self.begin_guarded(guard);
+        let c = self.cur;
+        let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
+        let any_hit = site.flags & sites::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0;
+        let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(valid, trace, join));
+        self.cur = trace;
+        let hit = self.soft_trace(handle, origin, direction, tmin, tmax, any_hit);
+        let walked = self.cur;
+        self.s.m.terminate(walked, Term::Br(join));
+        // (a lane that did not run, or whose ray was not valid, keeps what a miss gives)
+        let (f32t, i32t, i1) = (self.s.t.f32, self.s.t.i32, self.s.t.i1);
+        let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
+        let mut merged: Vec<V> = Vec::with_capacity(9);
+        let mut into_join = |m: &mut crate::emit::bitcode::Module, ty, inside, outside| {
+            let phi = m.phi(join, ty);
+            m.set_phi(phi, vec![(inside, walked), (outside, c)]);
+            merged.push(phi);
+        };
+        into_join(&mut self.s.m, i1, hit.hit, fls);
+        into_join(&mut self.s.m, f32t, hit.t, no_t);
+        into_join(&mut self.s.m, f32t, hit.u, no_t);
+        into_join(&mut self.s.m, f32t, hit.v, no_t);
+        into_join(&mut self.s.m, i32t, hit.front, zero);
+        into_join(&mut self.s.m, i32t, hit.instance_id, zero);
+        into_join(&mut self.s.m, i32t, hit.instance_index, zero);
+        into_join(&mut self.s.m, i32t, hit.geometry, zero);
+        into_join(&mut self.s.m, i32t, hit.primitive, zero);
+        self.cur = join;
+        // (the guard's lanes only: the others keep the register they had)
+        let pairs: Vec<(V, V)> = merged
+            .iter()
+            .map(|&value| {
+                let outside = if self.s.m.type_of(value) == f32t { no_t } else { zero };
+                (value, outside)
+            })
+            .collect();
+        let out = self.end_guarded(gate, &pairs);
+        let [h, t, u, v, front] = [out[0], out[1], out[2], out[3], out[4]];
+        let one = self.s.m.i32(1);
+        let front_bit = self.s.m.cmp(self.cur, pred::NE, front, zero);
+        let kind = self.hit_kind(self.cur, front_bit);
+        for &(reg, meaning) in site.outputs {
+            let value = match meaning {
+                Meaning::Hit | Meaning::Instance => self.s.m.select(self.cur, h, one, zero),
+                Meaning::Zero => zero,
+                Meaning::T => self.as_int(t),
+                Meaning::HitKind => {
+                    let entry = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                    let entry = self.i32_of(entry)?;
+                    self.s.m.select(self.cur, h, kind, entry)
+                }
+                Meaning::CommittedTOrEntry => {
+                    let entry = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                    let entry = self.i32_of(entry)?;
+                    let got = self.as_int(t);
+                    self.s.m.select(self.cur, h, got, entry)
+                }
+                Meaning::BaryI | Meaning::BaryJ => {
+                    let entry = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                    let entry = self.i32_of(entry)?;
+                    let got = self.as_int(if meaning == Meaning::BaryI { u } else { v });
+                    self.s.m.select(self.cur, h, got, entry)
+                }
+            };
+            self.write_placed(inst, Reg::V(reg), value, guard);
+        }
+        Ok(())
+    }
+
+    /// One dword of the structure buffer at `byte`, as the shader reads it.
+    fn soft_dword(&mut self, block: usize, h: V, byte: V) -> V {
+        let i32t = self.s.t.i32;
+        let undef = self.s.m.undef(i32t);
+        let (mask, align) = (self.s.m.i8(0x1), self.s.m.i32(4));
+        let loaded = self.s.op(block, "rawBufferLoad.i32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, undef, mask, align]);
+        self.s.m.extract(block, loaded, 0)
+    }
+
+    /// The float at `byte` of the structure buffer.
+    fn soft_float(&mut self, block: usize, h: V, byte: V) -> V {
+        let d = self.soft_dword(block, h, byte);
+        self.as_float(d)
+    }
+
+    /// The walk of our structure ([`RayMode::Software`]), in `self.cur`.
+    ///
+    /// The buffer: four header dwords (node count, triangle count, root, 0), then eight dwords
+    /// a node, then eleven a triangle ([`SOFT_HEADER_DWORDS`], `compat::rt`'s layout). The ray
+    /// tests the root box with the slabs, then walks every triangle, keeping the nearest hit;
+    /// an any-hit ray stops at the first. That is the answer the CPU's `SoftBvh::trace` gives.
+    fn soft_trace(&mut self, h: V, origin: [V; 3], direction: [V; 3], tmin: V, tmax: V, any_hit: bool) -> SoftHit {
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let c = self.cur;
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let (no_t, zero_f, one_f) = (self.s.m.f32(0), self.s.m.f32(0), self.s.m.f32(1.0f32.to_bits()));
+        // Where the triangles start: the header, then eight dwords a node.
+        let (four, eight_n, header_bytes) = (
+            self.s.m.i32(4),
+            self.s.m.i32(SOFT_NODE_DWORDS),
+            self.s.m.i32(SOFT_HEADER_DWORDS * 4),
+        );
+        let nodes = self.soft_dword(c, h, zero);
+        let triangles = self.soft_dword(c, h, four);
+        let node_dwords = self.s.m.bin(c, Bin::Mul, nodes, eight_n);
+        let node_bytes = self.s.m.bin(c, Bin::Mul, node_dwords, four);
+        let base = self.s.m.bin(c, Bin::Add, node_bytes, header_bytes);
+        // The root box: six floats right after the header.
+        let mut corners = [zero_f; 6];
+        for (k, b) in corners.iter_mut().enumerate() {
+            let byte = self.s.m.i32(SOFT_HEADER_DWORDS * 4 + 4 * k as u32);
+            *b = self.soft_float(c, h, byte);
+        }
+        // The slabs: near and far along the ray, and the axes it runs parallel to (which
+        // constrain nothing when the origin is inside them).
+        let mut near = self.s.m.f32(f32::NEG_INFINITY.to_bits());
+        let mut far = self.s.m.f32(f32::INFINITY.to_bits());
+        let mut lost = zero;
+        for axis in 0..3 {
+            let (low, high) = (corners[axis], corners[axis + 3]);
+            let (o, d) = (origin[axis], direction[axis]);
+            let par = self.s.m.cmp(c, pred::OEQ, d, zero_f);
+            let below = self.s.m.cmp(c, pred::OLT, o, low);
+            let above = self.s.m.cmp(c, pred::OGT, o, high);
+            let outside = self.s.m.bin(c, Bin::Or, below, above);
+            let bad = self.s.m.bin(c, Bin::And, par, outside);
+            lost = self.s.m.select(c, bad, one, lost);
+            // (a float division: `binary.f32` carries the shared Div code)
+            let inv = self.s.op(c, "binary.f32", Attr::ReadNone, f32t, 3, &[one_f, d]);
+            let out_low = self.s.m.bin(c, Bin::Sub, low, o);
+            let out_high = self.s.m.bin(c, Bin::Sub, high, o);
+            let t0 = self.s.m.bin(c, Bin::Mul, out_low, inv);
+            let t1 = self.s.m.bin(c, Bin::Mul, out_high, inv);
+            let swap = self.s.m.cmp(c, pred::OLT, t0, t1);
+            let (lo_t, hi_t) = (self.s.m.select(c, swap, t0, t1), self.s.m.select(c, swap, t1, t0));
+            let nearer = self.s.m.cmp(c, pred::OLT, near, lo_t);
+            near = self.s.m.select(c, nearer, lo_t, near);
+            let farther = self.s.m.cmp(c, pred::OLT, hi_t, far);
+            far = self.s.m.select(c, farther, hi_t, far);
+        }
+        let behind = self.s.m.cmp(c, pred::OLT, far, zero_f);
+        let empty = self.s.m.cmp(c, pred::OLT, far, near);
+        let beyond = self.s.m.cmp(c, pred::OLT, tmax, near);
+        let before = self.s.m.cmp(c, pred::OLT, far, tmin);
+        let mut miss = self.s.m.bin(c, Bin::Or, behind, empty);
+        miss = self.s.m.bin(c, Bin::Or, miss, beyond);
+        miss = self.s.m.bin(c, Bin::Or, miss, before);
+        let miss = self.s.m.cmp(c, pred::NE, miss, zero);
+        // The triangle walk: `i` runs over the count, `best` keeps the nearest hit.
+        let (header, body, done) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(miss, done, header));
+        self.cur = header;
+        let i = self.s.m.phi(header, i32t);
+        let best = self.s.m.phi(header, f32t);
+        let best_i = self.s.m.phi(header, i32t);
+        let found = self.s.m.phi(header, i32t);
+        let best_u = self.s.m.phi(header, f32t);
+        let best_v = self.s.m.phi(header, f32t);
+        let front = self.s.m.phi(header, i32t);
+        let any = self.s.m.i32(u32::from(any_hit));
+        let in_range = self.s.m.cmp(header, pred::IULT, i, triangles);
+        let stall = self.s.m.bin(header, Bin::Mul, found, any);
+        let stalled = self.s.m.cmp(header, pred::NE, stall, zero);
+        let no = self.s.m.bool(false);
+        let ok = self.s.m.select(header, stalled, no, in_range);
+        self.s.m.terminate(header, Term::CondBr(ok, body, done));
+        self.cur = body;
+        // The triangle: nine floats, then two ids.
+        let stride = self.s.m.i32(SOFT_TRIANGLE_DWORDS * 4);
+        let ahead = self.s.m.bin(body, Bin::Mul, i, stride);
+        let at = self.s.m.bin(body, Bin::Add, base, ahead);
+        let mut f = [zero_f; 9];
+        for (k, v) in f.iter_mut().enumerate() {
+            let step = self.s.m.i32(4 * k as u32);
+            let byte = self.s.m.bin(body, Bin::Add, at, step);
+            *v = self.soft_float(body, h, byte);
+        }
+        let (p0, p1, p2) = ([f[0], f[1], f[2]], [f[3], f[4], f[5]], [f[6], f[7], f[8]]);
+        let e1 = sub3(&mut self.s.m, body, p1, p0);
+        let e2 = sub3(&mut self.s.m, body, p2, p0);
+        let pvec = cross3(&mut self.s.m, body, direction, e2);
+        let det = dot3(&mut self.s.m, body, e1, pvec);
+        let inv = self.s.op(body, "binary.f32", Attr::ReadNone, f32t, 3, &[one_f, det]);
+        let tvec = sub3(&mut self.s.m, body, origin, p0);
+        let dp = dot3(&mut self.s.m, body, tvec, pvec);
+        let u = self.s.m.bin(body, Bin::Mul, dp, inv);
+        let qvec = cross3(&mut self.s.m, body, tvec, e1);
+        let vp = dot3(&mut self.s.m, body, direction, qvec);
+        let v = self.s.m.bin(body, Bin::Mul, vp, inv);
+        let tp = dot3(&mut self.s.m, body, e2, qvec);
+        let t = self.s.m.bin(body, Bin::Mul, tp, inv);
+        // (both faces count, as DXR's default does: a hit reports its face instead)
+        let uv = self.s.m.bin(body, Bin::Add, u, v);
+        let checks = [
+            self.s.m.cmp(body, pred::UGE, u, zero_f),
+            self.s.m.cmp(body, pred::OLE, u, one_f),
+            self.s.m.cmp(body, pred::UGE, v, zero_f),
+            self.s.m.cmp(body, pred::OLE, uv, one_f),
+            self.s.m.cmp(body, pred::OGT, t, zero_f),
+            self.s.m.cmp(body, pred::OGE, t, tmin),
+            self.s.m.cmp(body, pred::OLE, t, tmax),
+            self.s.m.cmp(body, pred::OLT, t, best),
+            self.s.m.cmp(body, pred::OLT, t, far),
+        ];
+        let mut hit = checks[0];
+        for check in &checks[1..] {
+            hit = self.s.m.bin(body, Bin::And, hit, *check);
+        }
+        // (a NaN in any of those comparisons is false: a ray that touches nothing takes nothing)
+        let next_i = self.s.m.bin(body, Bin::Add, i, one);
+        let next_best = self.s.m.select(body, hit, t, best);
+        let next_at = self.s.m.select(body, hit, i, best_i);
+        let next_found = self.s.m.select(body, hit, one, found);
+        let next_u = self.s.m.select(body, hit, u, best_u);
+        let next_v = self.s.m.select(body, hit, v, best_v);
+        let forward = self.s.m.cmp(body, pred::OGT, det, zero_f);
+        let back = self.s.m.i32(0xFF);
+        let faces_forward = self.s.m.select(body, forward, one, back);
+        let next_front = self.s.m.select(body, hit, faces_forward, front);
+        self.s.m.terminate(body, Term::Br(header));
+        self.s.m.set_phi(i, vec![(zero, c), (next_i, body)]);
+        let inf = self.s.m.f32(f32::INFINITY.to_bits());
+        self.s.m.set_phi(best, vec![(inf, c), (next_best, body)]);
+        self.s.m.set_phi(best_i, vec![(zero, c), (next_at, body)]);
+        self.s.m.set_phi(found, vec![(zero, c), (next_found, body)]);
+        self.s.m.set_phi(best_u, vec![(zero_f, c), (next_u, body)]);
+        self.s.m.set_phi(best_v, vec![(zero_f, c), (next_v, body)]);
+        self.s.m.set_phi(front, vec![(zero, c), (next_front, body)]);
+        // What the walk kept, at the exit: the header does not dominate it, so each value
+        // comes through a phi of its own.
+        self.cur = done;
+        let at_done = |m: &mut crate::emit::bitcode::Module, ty, inside, outside| {
+            let phi = m.phi(done, ty);
+            m.set_phi(phi, vec![(inside, header), (outside, c)]);
+            phi
+        };
+        let found_out = at_done(&mut self.s.m, i32t, found, zero);
+        let best_out = at_done(&mut self.s.m, f32t, best, no_t);
+        let at_out = at_done(&mut self.s.m, i32t, best_i, zero);
+        let u_out = at_done(&mut self.s.m, f32t, best_u, zero_f);
+        let v_out = at_done(&mut self.s.m, f32t, best_v, zero_f);
+        let front_out = at_done(&mut self.s.m, i32t, front, zero);
+        let stride_now = self.s.m.i32(SOFT_TRIANGLE_DWORDS * 4);
+        let ahead = self.s.m.bin(done, Bin::Mul, at_out, stride_now);
+        let tri_at = self.s.m.bin(done, Bin::Add, base, ahead);
+        let ids_at = self.s.m.i32(4 * 9);
+        let id_byte = self.s.m.bin(done, Bin::Add, tri_at, ids_at);
+        let id_high_byte = self.s.m.bin(done, Bin::Add, id_byte, four);
+        let instance_id = self.soft_dword(done, h, id_byte);
+        let instance_geometry = self.soft_dword(done, h, id_high_byte);
+        // (the header's phis are the body's back edge's values, which are still in scope)
+        let _ = (i, next_i);
+        SoftHit {
+            hit: self.s.m.cmp(done, pred::NE, found_out, zero),
+            t: best_out,
+            u: u_out,
+            v: v_out,
+            front: front_out,
+            instance_id,
+            instance_index: instance_id,
+            geometry: instance_geometry,
+            primitive: at_out,
+        }
+    }
+
+    /// The value of output `reg` with this meaning after the query: `hit` and the committed
     /// The value of output `reg` with this meaning after the query: `hit` and the committed
     /// t (when the site gives it), the register's value at E read from `inst`.
     fn output(&mut self, inst: &Inst, reg: u8, meaning: Meaning, hit: V, t: Option<V>) -> Result<V, Why> {
@@ -125,7 +564,7 @@ impl<'a> Lower<'a> {
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
-        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, ray: _ } = self.site_ray(inst, s, site, true)?;
         let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
@@ -164,7 +603,10 @@ impl<'a> Lower<'a> {
     }
 
     /// The structure site `s` traces against and its ray, as `inst` (at E) reads them.
-    fn site_ray(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site) -> Result<Ray, Why> {
+    ///
+    /// `hardware`: the handle is a structure view. Otherwise it is a plain buffer (our own
+    /// structure, [`RayMode::Software`]).
+    fn site_ray(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, hardware: bool) -> Result<Ray, Why> {
         let k = sites::view_slot(s.site).ok_or("a ray-query site not in the table")?;
         if k >= u32::from(RTAS_VIEWS) {
             return Err("more structure views in a program than structure slots");
@@ -173,7 +615,11 @@ impl<'a> Lower<'a> {
         // user-data dword tells the host which view that is.
         let (slot, dword) = self.rtas_view(site.view)?;
         self.host_word(RootType::Other(USER_RTAS + k), slot, dword);
-        let handle = self.s.rtas_handle(SLOT_RTAS + k as u8);
+        let handle = if hardware {
+            self.s.rtas_handle(SLOT_RTAS + k as u8)
+        } else {
+            self.s.root_srv_handle(SLOT_RTAS + k as u8)
+        };
         let mut bits = Vec::with_capacity(8);
         for &r in &site.ray {
             let v = inst.read(Reg::V(r)).ok_or("an unread ray register")?;
@@ -230,7 +676,7 @@ impl<'a> Lower<'a> {
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, mut ray } = self.site_ray(inst, s, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, mut ray } = self.site_ray(inst, s, site, true)?;
         let i32t = self.s.t.i32;
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
@@ -536,6 +982,17 @@ impl<'a> Lower<'a> {
 thread_local! {
     static RECORDED_TRACE_TMIN: std::cell::RefCell<Option<(V, V, Vec<V>)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[test]
+fn the_layer_picks_the_ray_mode() {
+    let was = host_ray_mode();
+    set_host_ray_mode(RayMode::Miss);
+    assert_eq!(host_ray_mode(), RayMode::Miss);
+    set_host_ray_mode(RayMode::Hardware);
+    assert_eq!(host_ray_mode(), RayMode::Hardware);
+    set_host_ray_mode(was);
 }
 
 /// Emits `dx.op.rayQuery_TraceRayInline` (op 179) in `block` with `(rq, handle, flags, mask,

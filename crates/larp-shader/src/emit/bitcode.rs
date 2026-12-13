@@ -407,12 +407,13 @@ impl Module {
         self.constant(ty, Const::Undef)
     }
     /// A constant struct or array of constants.
+    #[track_caller]
     pub fn aggregate(&mut self, ty: Ty, fields: &[V]) -> V {
         let ids = fields
             .iter()
             .map(|f| match f {
                 V::Const(i) => *i,
-                _ => panic!("aggregate of a non-constant"),
+                _ => panic!("aggregate of a non-constant, at {}", std::panic::Location::caller()),
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
