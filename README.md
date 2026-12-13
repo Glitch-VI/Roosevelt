@@ -13,10 +13,9 @@ not a pull request. We change too much of LARP, so the changes stay in this repo
 ## Why "Roosevelt"
 
 The RX 580 is a Polaris card from 2017. It is old, it is loud, and it still works.
-The project takes its name from a president who is also old and also still works.
-
-Roosevelt targets **one GPU first**: the AMD Radeon RX 580 (8 GB, Polaris 20, GCN 4).
-If it runs here, it should run on other Polaris and GCN cards too.
+The project takes its name from the oldest GTA V car
+Roosevelt targets: the AMD Radeon RX Polaris series
+> If it runs here on RX580 , it should run on other Polaris and GCN cards too.
 
 ---
 
