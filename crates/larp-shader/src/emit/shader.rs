@@ -626,7 +626,14 @@ impl Shader {
         );
         // (shape 16: a ray-tracing structure)
         let h = self.annotate(block, h, 16, 0);
-        self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
+        // The structure is a plain buffer here unless the host's own inline queries are
+        // what reads it: a shader that declares ray tracing where the device has no tier
+        // for it is refused (`CreateComputeShader`), and with our software walk it uses
+        // none.
+        self.flags |= flags::RAW_BUFFERS;
+        if super::lower::rayquery::host_ray_mode() == crate::RayMode::Hardware {
+            self.flags |= flags::RAYTRACING_TIER_1_1;
+        }
         self.root_srvs.push((slot, h));
         h
     }

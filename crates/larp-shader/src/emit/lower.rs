@@ -3508,9 +3508,10 @@ impl<'a> Lower<'a> {
     /// this host wave's.
     fn shape(&mut self, shape: super::wave::Shape, own: bool) -> Result<V, Why> {
         use super::wave::{Op, Shape};
-        if self.half_wave && matches!(shape, Shape::Active(..) | Shape::ActiveF64(..)) {
-            // (a reduction over the console's 32 lanes is not half-local yet: the program keeps
-            // its declared wave size, and the device refuses it instead of running it wrong)
+        if self.half_wave && matches!(shape, Shape::ActiveF64(..)) {
+            // (a reduction of a 64-bit value over the console's 32 lanes is not half-local
+            // yet: the program keeps its declared wave size, and the device refuses it
+            // rather than running it wrong)
             self.half_ok = false;
         }
         let (op, src, mask, ident, prefix) = match shape {
@@ -3574,6 +3575,31 @@ impl<'a> Lower<'a> {
         let arg = if float { self.as_float(x) } else { x };
         let ty = if float { f32t } else { i32t };
         let sfx = if float { "f32" } else { "i32" };
+        if self.half_wave {
+            // A reduction over the console's 32 lanes is half-local where every lane of the
+            // host wave runs: each half reduces itself, five steps of partner lanes inside
+            // it ([`Self::half_reduce`]). A masked one (not every lane runs) keeps the
+            // declared wave size, and the device refuses it rather than reducing a lane
+            // that is elsewhere.
+            let reducible = matches!(
+                op,
+                Op::AddU
+                    | Op::AddF
+                    | Op::MinU
+                    | Op::MaxU
+                    | Op::MinI
+                    | Op::MaxI
+                    | Op::MinF
+                    | Op::MaxF
+                    | Op::And
+                    | Op::Or
+                    | Op::Xor
+            );
+            if prefix.is_none() && reducible && self.all_lanes(self.cur_ir) {
+                return Ok(self.half_reduce(c, op, arg, ty, float));
+            }
+            self.half_ok = false;
+        }
         let r = match (op, prefix) {
             (Op::AddU | Op::AddF, Some(inclusive)) => {
                 let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
@@ -6771,6 +6797,58 @@ impl<'a> Lower<'a> {
     /// The console wave size.
     fn wave(&self) -> u32 {
         if self.x.native.wave64 { 64 } else { 32 }
+    }
+
+    /// A reduction over the console's 32 lanes, kept inside this lane's half of the host's
+    /// wave: five steps (16, 8, 4, 2, 1) in which every lane of the half combines its value
+    /// with its partner's, so at the last step every lane of the half holds the half's
+    /// result, and the other half holds its own. Every lane of the host wave must run: a
+    /// lane that sits in another block holds something else, and its partner would read it.
+    fn half_reduce(&mut self, c: usize, op: super::wave::Op, x: V, ty: super::bitcode::Ty, float: bool) -> V {
+        use super::wave::Op;
+        let sfx = if float { "f32" } else { "i32" };
+        let lane = self.lane_index();
+        let half = self.half_of();
+        let mut acc = x;
+        for d in [16u32, 8, 4, 2, 1] {
+            let k = self.s.m.i32(d);
+            let partner = self.s.m.bin(c, Bin::Xor, lane, k);
+            let host = self.s.m.bin(c, Bin::Or, partner, half);
+            self.s.flags |= flags::WAVE_OPS;
+            let y = self.s.op(c, &format!("waveReadLaneAt.{sfx}"), Attr::NoUnwind, ty, 117, &[acc, host]);
+            acc = match op {
+                Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, acc, y),
+                Op::And => self.s.m.bin(c, Bin::And, acc, y),
+                Op::Or => self.s.m.bin(c, Bin::Or, acc, y),
+                Op::Xor => self.s.m.bin(c, Bin::Xor, acc, y),
+                Op::MinU => {
+                    let p = self.s.m.cmp(c, pred::IULT, acc, y);
+                    self.s.m.select(c, p, acc, y)
+                }
+                Op::MaxU => {
+                    let p = self.s.m.cmp(c, pred::IUGT, acc, y);
+                    self.s.m.select(c, p, acc, y)
+                }
+                Op::MinI => {
+                    let p = self.s.m.cmp(c, pred::SLT, acc, y);
+                    self.s.m.select(c, p, acc, y)
+                }
+                Op::MaxI => {
+                    let p = self.s.m.cmp(c, pred::SGT, acc, y);
+                    self.s.m.select(c, p, acc, y)
+                }
+                Op::MinF => {
+                    let p = self.s.m.cmp(c, pred::OLT, acc, y);
+                    self.s.m.select(c, p, acc, y)
+                }
+                Op::MaxF => {
+                    let p = self.s.m.cmp(c, pred::OGT, acc, y);
+                    self.s.m.select(c, p, acc, y)
+                }
+                _ => acc,
+            };
+        }
+        acc
     }
 
     /// This lane's index in the host's wave (0..63), made in the entry block.
