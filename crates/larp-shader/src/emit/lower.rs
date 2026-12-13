@@ -2464,8 +2464,9 @@ fn note_wave(hash: u64, wave: u32, console_wave64: bool, half_wave: bool, half_o
     }
     eprintln!(
         "WAVE {hash:016x}: declares a wave of {wave} lanes (console wave64 {console_wave64}, half wave \
-         {half_wave}, half ok {half_ok}, host narrowest wave {}): {why}",
+         {half_wave}, half ok {half_ok}, host waves {} to {}): {why}",
         host_min_wave(),
+        host_max_wave(),
     );
 }
 
@@ -4054,26 +4055,28 @@ impl<'a> Lower<'a> {
         // runs it at its own (64). A program with a reduction this translation cannot make
         // half-local keeps 32, and the device refuses it rather than running it wrong.
         let wave_size = if self.half_wave && self.half_ok { None } else { self.s.wave_size };
+        // The declared size is the shader's own: `finish` takes it into `PSV0` and the entry
+        // point's `WaveSize`. Left as it was, a half-wave program would still declare the
+        // console's 32 and the device would refuse the pipeline.
+        self.s.wave_size = wave_size;
         // Which size the translation declares, and why, where a host whose narrowest wave is
         // wider cannot run it ([`note_wave`]).
-        if let Some(32) = wave_size.filter(|&w| w == 32) {
-            if host_min_wave() > 32 {
-                let why = if !self.half_wave {
-                    "the console program is not a compute one of waves of 32"
-                } else if self.half_ok {
-                    "the declared size was kept"
-                } else {
-                    self.half_why
-                };
-                note_wave(
-                    super::by_hash::current_hash(),
-                    32,
-                    self.x.native.wave64,
-                    self.half_wave,
-                    self.half_ok,
-                    why,
-                );
-            }
+        if wave_size == Some(32) {
+            let why = if !self.half_wave {
+                "the console program is not a compute one of waves of 32, or the host's narrowest wave is not known"
+            } else if self.half_ok {
+                "the declared size was kept"
+            } else {
+                self.half_why
+            };
+            note_wave(
+                super::by_hash::current_hash(),
+                32,
+                self.x.native.wave64,
+                self.half_wave,
+                self.half_ok,
+                why,
+            );
         }
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()

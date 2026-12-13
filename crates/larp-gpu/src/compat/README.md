@@ -65,12 +65,32 @@ Two answers are in the translator:
    refused. That is deliberate: a refused program draws nothing, a wrong one
    draws a wrong picture.
 
-Measured: the refusals did not fall. Before those two changes and after them,
-one run each: **1366 and 1365 refused pipelines**, 1021 refused programs, and a
-sample program's DXIL was byte-for-byte the same. So those 868 programs ask for
-32 lanes somewhere this translator never reaches, and the next step is to make
-the translator say which wave size it declares for a refused program instead of
-reading it out of the debug layer.
+Measured, not guessed. Every translation writes its wave size into `PSV0` and
+into the entry point's `WaveSize`. A diagnostics build now says one line per
+program that still declares 32 (`WAVE <hash>: declares a wave of 32 lanes (…):
+<why>`, `note_wave` in `emit/lower.rs`), and `tools/psv-wave.py` reads the same
+field out of a cache entry or a dumped DXIL.
+
+What that showed on 13/12/2026, over the 1037 refused programs:
+
+| | Programs whose DXIL declares a wave of 32 |
+|---|---|
+| before the fix | 917 |
+| after the fix | 3 (each one keeps 32 on purpose: a wave prefix this translation does not make half-local) |
+
+The cause was not a form the translator never reaches. The half-wave decision
+was taken **after** the shader had written its `PSV0` and its `WaveSize`
+metadata (`Lower::run`), so the DXIL kept declaring 32 while the translator
+believed it had declared nothing. That is also why the first two changes left
+the refusal count and the DXIL bytes where they were: a sample program was
+byte-for-byte the same. The size now reaches the shader before `finish()`.
+
+The other half of this wall was ours. 68 of the 84 compiled replacements in
+`bin/shader-replace/` are built with `[WaveSize(32)]`. A replacement is now used
+only when the host runs a wave size it declares (`shader_replace::wave_refused`,
+`PSV0` words 16 and 20): on this card those 68 are refused with one line each and
+the translation is used instead, and the 16 files that declare no wave size keep
+working.
 
 What each refusal really says is read by a tool, not guessed (next section).
 
@@ -115,10 +135,10 @@ still emits its op instead of the `BARY` attribute.
 | | |
 |---|---|
 | Frames | the title starts, presents frames at 40-60 fps |
-| Pipelines refused | 1365 (1021 written-out programs: 932 compute, 70 pixel, 23 vertex) |
+| Pipelines refused | 1365 (1021 written-out programs: 932 compute, 70 pixel, 23 vertex), measured before the wave fix; the run after it stopped before the queue drained, so this count is not measured again yet |
 | Pipelines made | the queue of 60 000 drains to 0 in about 20 minutes |
 | The picture | not the game yet |
-| GPU hang | intermittent: `0x887A0006` after some minutes, in a chain of six compute programs |
+| GPU hang | intermittent: `0x887A0006` after some minutes, in a chain of six compute programs; one run after the wave fix stopped in the first frames with `0x887A0020` (driver internal error) |
 
 The hang, as far as DRED breadcrumbs go: the card stops inside the frame's list
 8 (22 of its 27 commands done). That list is a repeating chain of six compute

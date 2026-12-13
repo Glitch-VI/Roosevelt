@@ -821,13 +821,17 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 /// narrowest and the widest wave the code runs in (0 and `u32::MAX` for none).
 fn waves(c: &Container) -> Result<(u32, u32), String> {
     let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its wave sizes cannot be read")?.data;
+    // The part's data begins with the runtime info's size, then the info itself.
     let word = |at: usize| {
         psv.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
             .ok_or_else(|| "a PSV0 part cut short".to_owned())
     };
     let info = word(0)? as usize;
-    Ok((word(4 + info + 16)?, word(4 + info + 20)?))
+    if info < 24 {
+        return Err(format!("PSV0 runtime info of {info} bytes: no wave sizes in it"));
+    }
+    Ok((word(4 + 16)?, word(4 + 20)?))
 }
 
 /// Why a host of `host_min`..`host_max` lanes cannot run code that declares the wave sizes
