@@ -227,7 +227,14 @@ fn make_ready() -> Option<Ready> {
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = %crate::host::tier_text(tier), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
-        tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+        if soft::wanted() {
+            tracing::info!(
+                "host ray tracing: the host's own (tier 1.1) is not used: the structures are built in software and \
+                 bound as plain buffers (compat mode)"
+            );
+        } else {
+            tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+        }
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
@@ -1244,6 +1251,12 @@ pub(crate) fn released(at: usize, len: usize) {
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
 pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Option<(u64, u64)> {
+    // In software the structure slot holds one of our own buffers: no acceleration structure
+    // is made by anyone, and the translated walk reads the bytes `compat::rt` wrote.
+    if let Some(gpu) = soft::binding(list, title) {
+        count(hash, P_BOUND_HOST);
+        return Some((gpu, 0));
+    }
     #[cfg(feature = "diagnostics")]
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program)) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
@@ -2102,6 +2115,9 @@ struct Job {
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+    // Without ray tracing our own structures are made here, as plain buffers, and the
+    // driver's is not asked for (compat mode).
+    soft::built(count, descs);
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
@@ -2992,6 +3008,236 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
     }
     *cursor += 1;
     Some(item)
+}
+
+// ---- ray tracing in software: our own structures, as ordinary buffers ----
+
+/// Whether the layer answers the title's ray tracing itself: no DirectX ray tracing on this
+/// device (below tier 1.1) and `compat` on. The structures are built on the CPU
+/// (`crate::compat::rt`) and bound as plain buffer views; no call of the driver's ray-tracing
+/// API is made (no state object, no acceleration structure).
+pub(crate) fn software() -> bool {
+    soft::wanted()
+}
+
+mod soft {
+    use super::*;
+    use crate::compat::rt::{SoftBvh, Triangle};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// One structure of ours: the buffer the shader reads and its card address.
+    struct Held {
+        resource: ID3D12Resource,
+        gpu: u64,
+        triangles: u32,
+    }
+
+    static SOFT: std::sync::OnceLock<Mutex<HashMap<u64, Held>>> = std::sync::OnceLock::new();
+    static EMPTY: std::sync::OnceLock<Option<Held>> = std::sync::OnceLock::new();
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+    /// Triangles at most in one structure: the shader's walk is linear, and this is what a
+    /// frame can pay for a ray (`larp_shader`'s `SOFT_MAX_TRIANGLES`).
+    const MOST: u32 = larp_shader::emit::SOFT_MAX_TRIANGLES;
+
+    fn map() -> &'static Mutex<HashMap<u64, Held>> {
+        SOFT.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Whether the soft path is the one to use.
+    pub(super) fn wanted() -> bool {
+        *WANTED.get_or_init(|| {
+            if !crate::compat::COMPAT {
+                return false;
+            }
+            let Some(host) = host() else { return false };
+            crate::host::raytracing_tier(&host.device).unwrap_or(0) < D3D12_RAYTRACING_TIER_1_1.0
+        })
+    }
+
+    /// A buffer the card reads and the CPU fills once, holding `bytes`.
+    fn upload(what: &str, bytes: &[u8]) -> Option<Held> {
+        let host = host()?;
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes.len().max(4) as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: a plain buffer of the bytes given, in an upload heap: no state, no clear.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut resource,
+            )
+        }
+        .ok()?;
+        let resource = resource?;
+        let mut at = std::ptr::null_mut();
+        // SAFETY: the buffer's own bytes, written once before any submission reads them.
+        unsafe { resource.Map(0, None, Some(&mut at)).ok()? };
+        // SAFETY: `at` addresses exactly `bytes.len()` bytes of the resource.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.cast::<u8>(), bytes.len()) };
+        // SAFETY: the mapping above.
+        unsafe { resource.Unmap(0, None) };
+        // SAFETY: a buffer of this resource; it outlives the value in `Held`.
+        let gpu = unsafe { resource.GetGPUVirtualAddress() };
+        crate::host::name(&resource, || what.to_owned());
+        Some(Held { resource, gpu, triangles: 0 })
+    }
+
+    /// The structure a program gets when the title built none here: no node, no triangle, so
+    /// every ray misses.
+    fn empty() -> Option<&'static Held> {
+        EMPTY.get_or_init(|| upload("soft structure: empty", &SoftBvh::default().structure_bytes())).as_ref()
+    }
+
+    /// The buffer to bind for the title's structure at `title` (`None`: no structure view).
+    /// Keeps the structure alive on `list` for the submission's life.
+    pub(super) fn binding(list: &HostList, title: Option<u64>) -> Option<u64> {
+        if !wanted() {
+            return None;
+        }
+        let held = title.and_then(|t| {
+            let found = map().lock().ok()?.get(&t).map(|h| (h.gpu, h.resource.clone()))?;
+            Some(found)
+        });
+        let (gpu, resource) = match held {
+            Some(found) => found,
+            None => {
+                let e = empty()?;
+                (e.gpu, e.resource.clone())
+            }
+        };
+        list.keep(&resource);
+        Some(gpu)
+    }
+
+    /// One geometry's triangles, from the title's own vertex and index buffers.
+    ///
+    /// Only the formats whose bytes are already what the shader reads are taken: three
+    /// `float32` a vertex and 16- or 32-bit indices. The console's quantised positions and
+    /// packed indices are decoded by the layer's own passes (`DECODE`, `POSITIONS`) for the
+    /// hardware path; reading them here would cost a readback, so those geometries are
+    /// counted and left out.
+    fn gather(described: &Described, out: &mut Vec<Triangle>) -> bool {
+        let floats = described.vertex_format == 6 && described.stride == 12;
+        let index = described.index_format;
+        if !floats || !matches!(index, 0 | 42 | 57) {
+            return false;
+        }
+        let corners = described.indices as usize / 3;
+        for k in 0..corners {
+            let mut corner = [0u32; 3];
+            for (j, slot) in corner.iter_mut().enumerate() {
+                let n = (k * 3 + j) as u64;
+                let read_index = match index {
+                    0 => Some(n as u32),
+                    42 => read::<u32>(described.ib + 4 * n),
+                    _ => read::<u16>(described.ib + 2 * n).map(u32::from),
+                };
+                let Some(i) = read_index.filter(|&i| u64::from(i) < u64::from(described.vertices)) else {
+                    return false;
+                };
+                *slot = i;
+            }
+            let vertex = |i: u32| -> Option<[f32; 3]> {
+                let at = described.vb + described.stride * u64::from(i);
+                Some([read::<f32>(at)?, read::<f32>(at + 4)?, read::<f32>(at + 8)?])
+            };
+            let (Some(a), Some(b), Some(c)) = (vertex(corner[0]), vertex(corner[1]), vertex(corner[2])) else {
+                return false;
+            };
+            out.push(Triangle { v0: a, v1: b, v2: c, ids: [0, 0] });
+        }
+        true
+    }
+
+    /// The title's build call: every bottom level's triangles become a structure of ours, one
+    /// buffer a structure, at its destination's address. Nothing here calls the driver's
+    /// ray-tracing API.
+    pub(super) fn built(count: u32, descs: *const u8) {
+        if !wanted() {
+            return;
+        }
+        let calls = u64::from(count.min(4096));
+        let mut made = 0u32;
+        let mut kept = 0u64;
+        let mut big = 0u32;
+        let mut odd = 0u32;
+        for i in 0..calls {
+            let d = descs as u64 + i * 80;
+            let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+            let Ok(header) = header(d + 8) else { continue };
+            if header.top {
+                // (a top level names instances, not triangles: its bottom levels are the ones
+                // built beside it, and this step binds those)
+                continue;
+            }
+            let mut triangles = Vec::new();
+            let mut complete = true;
+            for g in 0..u64::from(header.count) {
+                let Ok(described) = describe(header.descs + g * 56, 0) else {
+                    complete = false;
+                    continue;
+                };
+                if !gather(&described, &mut triangles) {
+                    complete = false;
+                }
+            }
+            if triangles.is_empty() {
+                odd += 1;
+                continue;
+            }
+            if triangles.len() as u32 > MOST {
+                big += 1;
+                continue;
+            }
+            if !complete {
+                odd += 1;
+            }
+            let mut bvh = SoftBvh::default();
+            bvh.build(&triangles);
+            let bytes = bvh.structure_bytes();
+            let Some(held) = upload("soft structure: the title's triangles", &bytes) else { continue };
+            kept += triangles.len() as u64;
+            made += 1;
+            map().lock().map(|mut m| m.insert(dest, held)).ok();
+            // From here a software query has a structure to walk: programs translated after
+            // this point walk it (`larp_shader::set_soft_structures`).
+            larp_shader::set_soft_structures(true);
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        if call == 0 || call % 200 == 0 {
+            tracing::info!(
+                call = call + 1,
+                structures = made,
+                triangles = kept,
+                over_the_limit = big,
+                unreadable = odd,
+                "host ray tracing: software structures built on the CPU from the title's geometry"
+            );
+        }
+        ONCE.call_once(|| {
+            tracing::info!(
+                "host ray tracing: software, in our own code (compat mode): the title's structures are built on the \
+                 CPU and bound as plain buffers, and no acceleration structure or state object is made"
+            );
+        });
+    }
 }
 
 #[cfg(test)]

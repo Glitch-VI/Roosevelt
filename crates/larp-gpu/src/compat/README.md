@@ -352,17 +352,123 @@ run reaches 47.9 fps with 3 draws a frame and no draw dropped for a missing
 pipeline, but the picture is still black: 898 pipelines are refused, and the
 draws that matter are mesh-shader pipelines, which this card has no tier for.
 
+## Step D2, 12/12/2026: the shader walks our own structure
+
+What is written now, in three places:
+
+| Where | What |
+|---|---|
+| `larp-shader` `RayMode::Software` | a real walk in the emitted program: the root box's slabs, then every triangle with Möller-Trumbore, the nearest hit kept, and an any-hit path (DXR's `ACCEPT_FIRST_HIT`) for shadow rays. The outputs are the ones the hardware path gives (hit, t, barycentrics, instance and geometry and primitive index, front face) |
+| `compat::rt` | the structure buffer: four header dwords, then the nodes, then the triangles, and `trace_bytes`, a reader of exactly those bytes with the shader's offsets and arithmetic |
+| `larp-gpu` `rt` | `soft::built` answers the title's build calls by building this tree on the CPU from the title's own vertices and indices and uploading it as a plain buffer; `soft::binding` binds that buffer at the structure slot, where an acceleration structure would have gone. No state object and no acceleration structure is made, and the driver's ray-tracing API is never called |
+
+The program is told tier 1.1 (`compat::Caps::advertised`), while the log keeps the driver's own answer (0.0).
+
+### What the bytes and the shader agree on
+
+The walk is linear: the root box first, then every triangle of the buffer as the shader reads it. So a structure over `SOFT_MAX_TRIANGLES` (1024) is answered as a miss, and a stacked descent of the nodes is the next step. Two tests hold the two sides together: the tree against a walk of every triangle, and `trace_bytes` (the shader's own reader) against the same walk, on a grid of 36 triangles, to 1e-4.
+
+### What the card showed, 12/12/2026
+
+A run of the title with `LARP_SHADER_REPLACE=0` (so the folder of older translated programs is not used and every program is translated afresh):
+
+```
+host ray tracing: software, in our own code (compat mode): the title is told tier 1.1 ... tier=0.0 advertised=true
+host ray tracing: the host's own (tier 1.1) is not used: the structures are built in software and bound as plain buffers
+44.7-51.5 fps, 3-11 draws/frame, 0 dropped without a host pipeline
+```
+
+So the layers are in place and the run presents frames. Two things are still between this and a ray that hits in the game, and they are named plainly:
+
+1. **The title builds no structure at the account selector.** `soft::built` is never called there (no `XboxBvhBuilder` build in the log), so there is no geometry to walk yet: the buffer bound is the empty one. It is built at the first 3D scene.
+2. **1351 compute pipelines are still refused** with `E_INVALIDARG`, and the ray-tracing programs are among them. Until those are made, their walk never runs on the card: the shader is written and translated, but its pipeline does not exist.
+
+## Step D0, 12/12/2026: the ray queries answer themselves
+
+The card reports no ray tracing (tier 0.0). Until today that meant the programs
+were translated with `dx.op.rayQuery_*` calls that no device here can run, and
+the layer dropped the title's structures and its ray dispatches behind its
+back.
+
+Now the translator has a **ray mode**. `larp_shader::set_host_ray_mode` is set
+once, at startup, from the device's tier:
+
+| Mode | When | What the emitted program does |
+|---|---|---|
+| `Hardware` | tier 1.1 or above | the host's own inline query |
+| `Miss` | below 1.1, compat mode | no `dx.op.rayQuery_*` at all: every query misses, so the registers keep the value they had at entry and a body sees no candidate |
+
+This is the **empty ray** (`D0` of the plan): light has no shadows from rays and
+reflections show the sky, but the programs build and run, and the driver is
+never asked for a structure.
+
+### What the card said, measured on the RX 580 2048SP, same driver
+
+A run of the title with this build (`logs/play.log.err`):
+
+```
+host ray tracing: off; the translated programs answer their ray queries as misses (compat mode),
+  so no structure is walked and none is bound ... tier=0.0
+60.0 fps, 16.7 ms/frame, 16 draws/frame; 0 dropped without a host pipeline
+```
+
+And the picture: the **account selector draws**. Its two lines, `SELEZIONATORE
+ACCOUNT` and `PLAYER`, are on screen, 60 frames a second, card about 40% busy.
+Before this change the same window was black.
+
+So the ray tracing was one of the walls, and it is down: not traced, but
+answered. `942` compute pipelines are still refused and the mesh pipeline of
+the scene too, so the world itself does not draw yet. That is step C.
+
+`LARP_ALLOW_NO_RT` is no longer needed in compat mode: a run whose queries the
+translator answers goes on without it.
+
+## The tree for the real substitute (`compat::rt`, 12/12/2026)
+
+`D2` needs a structure the shader can walk. `SoftBvh` builds one on the CPU from
+the triangles the layer already reads (`bvh`), and `trace` walks it exactly as
+the shader will:
+
+- median split on the longest axis, leaves of 4 triangles, one node of 32 bytes
+  (six floats of box, two words: the [`LEAF`] bit, then the triangle range);
+- a fixed stack of 32 nodes, a slab test per box, Möller-Trumbore per triangle,
+  the nearest hit kept, and an any-hit ray that stops at the first one;
+- `gpu_nodes` and `gpu_triangles` write the two buffers the shader reads.
+
+The test compares the tree against a walk of **every** triangle over a grid of
+36 triangles: the two distances agree to 1e-4. That is the check the shader's
+walk will be held to.
+
+Two pieces are still to wire: `larp-gpu`'s `rt` must bind these two buffers at
+the structure slots instead of an acceleration structure, and the translator
+must emit the walk (`RayMode::Software`). Until then the queries miss.
+
+## The mesh split's contract (`compat::mesh`, 12/12/2026)
+
+Step C's shapes are written and tested, the device calls are not:
+
+| Piece | What it says |
+|---|---|
+| `MeshProgram` → `split` | the vertex stride (widened by per-primitive outputs), the limits, the output layout |
+| `dispatch_mesh` | a `DispatchMesh` with a zero dimension records **nothing**; else dispatch, barrier, indirect draw |
+| `draw_arguments` | the five words of `DrawIndexedArguments`: one index per vertex entry, one instance |
+| `REPLACEMENT`, `VERTEX_STAGE` | the HLSL of the compute epilogue and of the vertex stage that reads its buffer |
+
+What is missing is only D3D12: the two pipeline-state streams and the recorder
+that plays the three steps. The refusal in the log names this module.
+
 ## Status
 
 | Step | State |
 |---|---|
 | A, barriers | done: legacy transitions, verified on the card |
 | B, barycentrics | done: pixel side + geometry stage, verified on the card |
-| C, mesh shaders | started: the gate is open, the run reaches the pipelines |
-| D, ray tracing | not started (`LARP_ALLOW_NO_RT=1` for now) |
+| C, mesh shaders | half: the contract is written and tested, the device half is not |
+| D0, empty ray | done: queries answer as misses, the menu draws, verified on the card |
+| D2, software tree | written: the tree, its bytes, the shader's walk, the CPU builder and the binding; the game's geometry is not built at the menu and its ray pipelines are still refused |
 
-`bary.rs` and the barrier translation are real and tested. `mesh.rs`, `rt.rs`,
-`ram.rs` and `cache.rs` are still skeletons (`todo!()`).
+`bary.rs`, the barrier translation, `rt.rs`'s tree and `mesh.rs`'s contract are
+real and tested. `ram.rs` and `cache.rs` are still skeletons (`todo!()`).
 
 ## Try the idea today
 

@@ -80,8 +80,22 @@ impl Caps {
     /// The title asks the same questions; it must hear "yes" for the pipelines
     /// it builds to be accepted at all. The substitutes then stand behind that
     /// answer, so this must never be called before [`plan`] is carried out.
+    ///
+    /// What each answer is already backed by:
+    ///
+    /// | Answer | Behind it |
+    /// |---|---|
+    /// | enhanced barriers | legacy transitions ([`barriers`]), verified on the card |
+    /// | barycentrics | the geometry stage's attribute ([`bary`]), verified on the card |
+    /// | mesh shaders | the split's shapes ([`mesh`]): the device half is not wired yet |
+    /// | ray tracing | the queries answered as misses (`larp_shader::RayMode::Miss`) |
     pub fn advertised(self) -> Caps {
-        todo!("report every capability as present: the substitutes keep the promise")
+        Caps {
+            enhanced_barriers: true,
+            mesh_shaders: true,
+            barycentrics: true,
+            ray_tracing: true,
+        }
     }
 }
 
@@ -152,6 +166,19 @@ mod tests {
             ray_tracing: true,
         };
         assert_eq!(plan(card.missing()), vec![Substitute::MeshByCompute]);
+    }
+
+    #[test]
+    fn a_card_that_lacks_everything_advertises_everything() {
+        let polaris = Caps {
+            enhanced_barriers: false,
+            mesh_shaders: false,
+            barycentrics: false,
+            ray_tracing: false,
+        };
+        let told = polaris.advertised();
+        assert!(told.enhanced_barriers && told.mesh_shaders && told.barycentrics && told.ray_tracing);
+        assert!(!told.missing().any());
     }
 
     #[test]

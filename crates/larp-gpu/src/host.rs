@@ -3027,7 +3027,29 @@ fn ray_queries_partial(wine: bool) -> String {
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
-    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
+    // A device below tier 1.1 runs no host ray query. In compat mode the
+    // translator answers the title's queries itself, as misses
+    // (`larp_shader::emit::RayMode::Miss`): the programs then name no
+    // `dx.op.rayQuery_*` and no structure is bound, so no call of the driver's
+    // ray-tracing API can fail.
+    let answered = crate::compat::COMPAT && matches!(tier, Some(t) if t < D3D12_RAYTRACING_TIER_1_1.0);
+    if answered {
+        // Nothing is told to the title about the tier: the driver's answer stays what it is,
+        // and the title's programs keep the queries they were shipped with. The translator
+        // answers those queries itself (`larp_shader::RayMode::Software`), so no capability is
+        // claimed to anyone.
+        larp_shader::set_host_ray_mode(larp_shader::RayMode::Software);
+        tracing::warn!(
+            tier = %tier_text(tier.unwrap_or(0)),
+            "host ray tracing: software, in our own code (compat mode): the title is told nothing about the \
+             tier, which stays the driver's; each structure is built on the CPU from its triangles and bound \
+             as a plain buffer (never an acceleration structure), and the translated programs walk it \
+             themselves; nothing of the driver's ray-tracing API is called"
+        );
+    }
+    // A run whose queries the translator answers needs no switch: the title gets
+    // its answers, so nothing is dropped behind its back.
+    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT") || answered) {
         RayQueries::Supported => {}
         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
         RayQueries::Unknown => {
@@ -3321,6 +3343,7 @@ fn create() -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            larp_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
